@@ -84,7 +84,7 @@ interface DownloadsTabProps {
     onDownloadCompleted: (info: CompletedDownloadInfo) => void;
 }
 
-const SUPPORTED_PLATFORMS = ['YouTube', 'YouTube Music', 'Shorts', 'Playlists'] as const;
+const YOUTUBE_MODES = ['YouTube', 'YouTube Music', 'Shorts', 'Playlists', 'yt-dlp'] as const;
 
 // Desenvuelve redirecciones de Google Search (google.com/url?...&url=...) antes de detectar YouTube
 function unwrapUrlForDetection(raw: string): string {
@@ -105,15 +105,17 @@ function unwrapUrlForDetection(raw: string): string {
     return trimmed;
 }
 
-function detectPlatformFromUrl(raw: string): (typeof SUPPORTED_PLATFORMS)[number] | null {
+function detectYouTubeKindFromUrl(raw: string): (typeof YOUTUBE_MODES)[number] | null {
     const normalized = unwrapUrlForDetection(raw).toLowerCase();
     if (!normalized) return null;
-    if (!normalized.includes('youtube.com') && !normalized.includes('youtu.be')) {
-        return null;
-    }
+    const isYt =
+        normalized.includes('youtube.com') ||
+        normalized.includes('youtu.be') ||
+        normalized.includes('youtube-nocookie.com');
+    if (!isYt) return null;
     if (normalized.includes('music.youtube.com')) return 'YouTube Music';
     if (normalized.includes('/shorts/')) return 'Shorts';
-    if (normalized.includes('/playlist?')) return 'Playlists';
+    if (normalized.includes('list=') || normalized.includes('/playlist')) return 'Playlists';
     return 'YouTube';
 }
 
@@ -355,7 +357,7 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
         const activeTaskIdRef = useRef<string | null>(null);
         const processingRef = useRef<boolean>(false);
 
-        const detectedPlatform = useMemo(() => detectPlatformFromUrl(urlInput), [urlInput]);
+        const detectedPlatform = useMemo(() => detectYouTubeKindFromUrl(urlInput), [urlInput]);
 
         // Verifica permisos de almacenamiento al entrar por primera vez a Descargas
         const refreshStoragePermission = useCallback(async () => {
@@ -530,7 +532,7 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                 setSearchError(t('downloads.errorEmptyUrl'));
                 return;
             }
-            if (!detectPlatformFromUrl(trimmed)) {
+            if (!detectYouTubeKindFromUrl(trimmed)) {
                 setSearchError(t('downloads.errorUnsupported'));
                 return;
             }
@@ -786,10 +788,12 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                         </TouchableOpacity>
                     </View>
 
-                    {/* Indicadores de plataformas soportadas */}
+                    {/* Indicadores exclusivos de YouTube con motor yt-dlp */}
                     <View style={styles.platformsRow}>
-                        {SUPPORTED_PLATFORMS.map((p) => {
-                            const highlighted = detectedPlatform === p;
+                        {YOUTUBE_MODES.map((p) => {
+                            const highlighted =
+                                detectedPlatform === p ||
+                                (p === 'yt-dlp' && detectedPlatform !== null);
                             return (
                                 <View
                                     key={p}
@@ -892,7 +896,7 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                                             {mediaInfo.title}
                                         </Text>
                                         <Text style={[styles.previewUploader, { color: mutedColor }]} numberOfLines={1}>
-                                            {mediaInfo.uploader} · {mediaInfo.platform}
+                                            {mediaInfo.uploader} · {mediaInfo.platform || 'YouTube'} · yt-dlp
                                         </Text>
                                     </View>
                                 </>
@@ -909,7 +913,7 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                                         {mediaInfo.title}
                                     </Text>
                                     <Text style={[styles.previewUploader, { color: mutedColor }]} numberOfLines={1}>
-                                        {mediaInfo.uploader} · {mediaInfo.platform}
+                                        {mediaInfo.uploader} · {mediaInfo.platform || 'YouTube'} · yt-dlp
                                     </Text>
                                 </View>
                             )}

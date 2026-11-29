@@ -5,6 +5,10 @@ export {
     isSupportedLanguage,
     getLanguageMeta,
     translate,
+    getLanguageAlphabet,
+    getTrackIndexLetter,
+    normalizeTrackTimestampMs,
+    getTrackMonthBucket,
 } from './registry';
 export { LanguageProvider, useI18n } from './LanguageContext';
 export type {

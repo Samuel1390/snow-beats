@@ -29,19 +29,19 @@ import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.util.Locale
 
-data class ExtractionStrategy(
+private data class YouTubeClientStrategy(
   val name: String,
   val extractorArgs: String? = null,
   val extraOptions: List<Pair<String, String?>> = emptyList()
 )
 
-data class PreviewStreamSelection(
+private data class PreviewStreamSelection(
   val isAudioOnly: Boolean,
   val streamUrl: String?,
   val headers: Map<String, String>
 )
 
-// Motor nativo de extracción y descarga exclusivamente para YouTube mediante yt-dlp + FFmpeg
+// Motor nativo de extracción y descarga exclusivo para YouTube basado únicamente en yt-dlp + FFmpeg
 object SnowDownloaderEngine {
   private const val TAG = "SnowDownloaderEngine"
   private const val PREFS_NAME = "snow_beats_storage_prefs"
@@ -56,15 +56,15 @@ object SnowDownloaderEngine {
   @Volatile
   private var updatedThisSession = false
   @Volatile
-  private var lastSuccessfulStrategyName: String? = null
-
+  private var lastWorkingStrategyName: String? = null
   private val initLock = Any()
   private val updateLock = Any()
 
-  private val allowedHosts = listOf(
+  private val allowedYouTubeHosts = listOf(
     "youtube.com",
     "youtu.be",
-    "music.youtube.com"
+    "music.youtube.com",
+    "youtube-nocookie.com"
   )
 
   fun ensureInitialized(context: Context) {
@@ -97,7 +97,7 @@ object SnowDownloaderEngine {
       }
       initialized = true
 
-      // Mantiene actualizado el binario yt-dlp cada 24h para evitar bloqueos anti-bot de YouTube
+      // Actualiza el binario yt-dlp cada 24h para mantenerse compatible con cambios de YouTube
       maybeUpdateYtDlp(appCtx, force = false)
     }
   }
@@ -162,6 +162,7 @@ object SnowDownloaderEngine {
     }
   }
 
+  // Obtiene la URI persistida de SAF si el usuario concedió acceso a una carpeta
   fun getPersistedSafTreeUri(context: Context): Uri? {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val saved = prefs.getString(KEY_SAF_TREE_URI, null) ?: return null
@@ -172,6 +173,7 @@ object SnowDownloaderEngine {
     return if (stillGranted) uri else null
   }
 
+  // Guarda el permiso persistente devuelto por ACTION_OPEN_DOCUMENT_TREE (compatible con HyperOS)
   fun handleSafResult(context: Context, resultCode: Int, data: Intent?): Boolean {
     if (resultCode != Activity.RESULT_OK) return false
     val treeUri = data?.data ?: return false
@@ -266,37 +268,29 @@ object SnowDownloaderEngine {
     }
   }
 
-  fun detectPlatform(url: String): String? {
-    return try {
-      val host = (Uri.parse(url).host ?: "")
-        .lowercase(Locale.US)
-        .removePrefix("www.")
-        .removePrefix("m.")
-      if (host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be") {
-        "YouTube"
-      } else {
-        null
-      }
-    } catch (_: Exception) {
-      null
-    }
-  }
-
-  fun isAllowedUrl(url: String): Boolean {
+  // Acepta exclusivamente URLs de YouTube (youtube.com, youtu.be, music.youtube.com, m.youtube.com)
+  fun isAllowedYouTubeUrl(url: String): Boolean {
     return try {
       val parsed = Uri.parse(url.trim())
       val scheme = parsed.scheme?.lowercase(Locale.US)
       if (scheme != "http" && scheme != "https") return false
-      val host = (parsed.host ?: "")
-        .lowercase(Locale.US)
-        .removePrefix("www.")
-        .removePrefix("m.")
-      allowedHosts.any { allowed -> host == allowed || host.endsWith(".$allowed") }
+      val host = (parsed.host ?: "").lowercase(Locale.US).removePrefix("www.").removePrefix("m.")
+      allowedYouTubeHosts.any { allowed -> host == allowed || host.endsWith(".$allowed") }
     } catch (_: Exception) {
       false
     }
   }
 
+  private fun detectYouTubeLabel(url: String): String {
+    return try {
+      val host = (Uri.parse(url).host ?: "").lowercase(Locale.US)
+      if (host.startsWith("music.")) "YouTube Music" else "YouTube"
+    } catch (_: Exception) {
+      "YouTube"
+    }
+  }
+
+  // Extrae la URL real si el usuario pegó una redirección de Google Search
   private fun unwrapGoogleRedirect(rawUrl: String): String {
     val trimmed = rawUrl.trim()
     return try {
@@ -317,108 +311,123 @@ object SnowDownloaderEngine {
     }
   }
 
-  // Normaliza URLs de YouTube, YouTube Music, Shorts, Live y Playlists limpiando parámetros de rastreo
+  // Limpia parámetros de rastreo (?si=, ?pp=, ?feature=, ?utm_*) preservando v, list, index y t
   private fun normalizeYouTubeUrl(rawUrl: String): String {
-    val current = unwrapGoogleRedirect(rawUrl)
+    val unwrapped = unwrapGoogleRedirect(rawUrl)
     return try {
-      val uri = Uri.parse(current)
-      val host = (uri.host ?: "")
-        .lowercase(Locale.US)
-        .removePrefix("www.")
-        .removePrefix("m.")
-      val path = (uri.path ?: "").trimEnd('/')
+      val uri = Uri.parse(unwrapped)
+      val host = (uri.host ?: "").lowercase(Locale.US).removePrefix("www.").removePrefix("m.")
+      val path = uri.path ?: ""
 
+      // Enlaces cortos youtu.be/<id>?si=...
       if (host == "youtu.be") {
-        val videoId = path.removePrefix("/").substringBefore('/')
+        val videoId = path.trim('/').substringBefore('/')
         if (videoId.isNotBlank()) {
-          return "https://www.youtube.com/watch?v=$videoId"
+          val listId = uri.getQueryParameter("list")
+          val builder = Uri.Builder()
+            .scheme("https")
+            .authority("www.youtube.com")
+            .path("/watch")
+            .appendQueryParameter("v", videoId)
+          if (!listId.isNullOrBlank()) {
+            builder.appendQueryParameter("list", listId)
+          }
+          return builder.build().toString()
         }
       }
 
-      if (host == "youtube.com" || host.endsWith(".youtube.com")) {
-        if (path == "/playlist") {
-          val listId = uri.getQueryParameter("list")
-          if (!listId.isNullOrBlank()) {
-            return "https://www.youtube.com/playlist?list=$listId"
+      // Enlaces youtube.com/watch o playlist o shorts o music.youtube.com
+      val keepParams = setOf("v", "list", "index")
+      val cleanBuilder = uri.buildUpon().clearQuery()
+      for (name in uri.queryParameterNames) {
+        if (keepParams.contains(name.lowercase(Locale.US))) {
+          val value = uri.getQueryParameter(name)
+          if (!value.isNullOrBlank()) {
+            cleanBuilder.appendQueryParameter(name, value)
           }
-        }
-        if (path.startsWith("/shorts/") || path.startsWith("/live/") || path.startsWith("/embed/")) {
-          val videoId = path.substringAfterLast('/')
-          if (videoId.isNotBlank()) {
-            return "https://www.youtube.com/watch?v=$videoId"
-          }
-        }
-        val videoId = uri.getQueryParameter("v")
-        if (!videoId.isNullOrBlank()) {
-          return "https://www.youtube.com/watch?v=$videoId"
         }
       }
-      current
+      cleanBuilder.build().toString()
     } catch (_: Exception) {
-      current
+      unwrapped
     }
   }
 
-  // Clientes yt-dlp resistentes a anti-bot en YouTube Android (sin runtime JS ni PO Token)
-  private fun buildYouTubeStrategies(prioritizeLastSuccess: Boolean): List<ExtractionStrategy> {
+  // Clientes Innertube de YouTube ordenados por estabilidad en Android (sin necesidad de PO Token ni cookies)
+  private fun buildYouTubeStrategies(): List<YouTubeClientStrategy> {
     val base = listOf(
-      ExtractionStrategy(
+      YouTubeClientStrategy(
         name = "yt_android_vr",
-        extractorArgs = "youtube:player_client=android_vr;player_skip=webpage,configs"
+        extractorArgs = "youtube:player_client=android_vr"
       ),
-      ExtractionStrategy(
-        name = "yt_tv_android_vr",
-        extractorArgs = "youtube:player_client=tv,android_vr;player_skip=webpage,configs"
+      YouTubeClientStrategy(
+        name = "yt_android_sdkless",
+        extractorArgs = "youtube:player_client=android_sdkless"
       ),
-      ExtractionStrategy(
-        name = "yt_tv_embedded",
-        extractorArgs = "youtube:player_client=tv_embedded;player_skip=webpage"
-      ),
-      ExtractionStrategy(
+      YouTubeClientStrategy(
         name = "yt_ios",
-        extractorArgs = "youtube:player_client=ios;player_skip=webpage,configs"
+        extractorArgs = "youtube:player_client=ios"
       ),
-      ExtractionStrategy(
-        name = "yt_android",
-        extractorArgs = "youtube:player_client=android;player_skip=webpage,configs"
+      YouTubeClientStrategy(
+        name = "yt_tv_embedded",
+        extractorArgs = "youtube:player_client=tv_embedded"
       ),
-      ExtractionStrategy(
-        name = "yt_safari_mweb",
-        extractorArgs = "youtube:player_client=web_safari,mweb"
+      YouTubeClientStrategy(
+        name = "yt_tv_android_vr",
+        extractorArgs = "youtube:player_client=tv,android_vr"
+      ),
+      YouTubeClientStrategy(
+        name = "yt_mweb",
+        extractorArgs = "youtube:player_client=mweb"
+      ),
+      YouTubeClientStrategy(
+        name = "yt_default"
       )
     )
 
-    val preferred = if (prioritizeLastSuccess) lastSuccessfulStrategyName else null
-    if (preferred.isNullOrBlank()) return base
+    val preferred = lastWorkingStrategyName ?: return base
     val matched = base.firstOrNull { it.name == preferred } ?: return base
     return listOf(matched) + base.filter { it.name != preferred }
   }
 
-  private fun applyStrategyToRequest(request: YoutubeDLRequest, strategy: ExtractionStrategy) {
+  private fun applyStrategyToRequest(request: YoutubeDLRequest, strategy: YouTubeClientStrategy) {
     if (!strategy.extractorArgs.isNullOrBlank()) {
       request.addOption("--extractor-args", strategy.extractorArgs)
     }
-    strategy.extraOptions.forEach { (opt, value) ->
-      if (value == null) request.addOption(opt) else request.addOption(opt, value)
+    for ((opt, value) in strategy.extraOptions) {
+      if (value != null) request.addOption(opt, value) else request.addOption(opt)
     }
   }
 
-  private fun isRetryableExtractorError(e: Exception): Boolean {
+  private fun isRetryableYouTubeError(e: Exception): Boolean {
     val raw = buildCauseChain(e).lowercase(Locale.US)
     return raw.contains("403") ||
       raw.contains("forbidden") ||
       raw.contains("sign in") ||
+      raw.contains("confirm you're not a bot") ||
       raw.contains("bot") ||
-      raw.contains("player") ||
-      raw.contains("requested format is not available") ||
       raw.contains("nsig") ||
-      raw.contains("sabr")
+      raw.contains("sabr") ||
+      raw.contains("po token") ||
+      raw.contains("requested format is not available") ||
+      raw.contains("unable to extract") ||
+      raw.contains("player response") ||
+      raw.contains("empty media response")
   }
 
-  // Extrae metadatos, formatos de audio/video o lista de reproducción exclusivamente de YouTube mediante yt-dlp
+  // Extrae metadatos, streaming de vista previa y calidades reales exclusivamente de YouTube usando yt-dlp
   fun extractMediaInfo(context: Context, rawUrl: String): Map<String, Any?> {
-    val unwrapped = unwrapGoogleRedirect(rawUrl)
-    if (!isAllowedUrl(unwrapped)) {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) {
+      return mapOf(
+        "ok" to false,
+        "errorCode" to "EMPTY_URL",
+        "errorMessage" to "Ingresa un enlace de YouTube."
+      )
+    }
+
+    val normalized = normalizeYouTubeUrl(trimmed)
+    if (!isAllowedYouTubeUrl(normalized)) {
       return mapOf(
         "ok" to false,
         "errorCode" to "UNSUPPORTED_URL",
@@ -434,12 +443,12 @@ object SnowDownloaderEngine {
       )
     }
 
-    val url = normalizeYouTubeUrl(unwrapped)
+    val platformLabel = detectYouTubeLabel(normalized)
 
     return try {
       ensureInitialized(context)
 
-      val strategies = buildYouTubeStrategies(prioritizeLastSuccess = true)
+      val strategies = buildYouTubeStrategies()
       var rawOut = ""
       var bestMaxHeight = -1
       var bestStrategyName: String? = null
@@ -450,15 +459,13 @@ object SnowDownloaderEngine {
       while (idx < strategies.size) {
         val strategy = strategies[idx]
         try {
-          val request = YoutubeDLRequest(url).apply {
+          val request = YoutubeDLRequest(normalized).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
             addOption("--flat-playlist")
             addOption("--no-check-certificates")
             addOption("--geo-bypass")
             addOption("--force-ipv4")
-            addOption("--socket-timeout", "15")
-            addOption("--extractor-retries", "2")
             applyStrategyToRequest(this, strategy)
           }
           val response = YoutubeDL.getInstance().execute(request, "extract_${System.currentTimeMillis()}")
@@ -478,16 +485,12 @@ object SnowDownloaderEngine {
               bestStrategyName = strategy.name
               lastException = null
             }
-            // Si ya obtuvimos respuesta válida tras los 2 clientes principales, evita golpear clientes más sensibles
-            if (idx >= 1 && rawOut.isNotBlank()) {
-              break
-            }
-            Log.i(TAG, "YouTube strategy=${strategy.name} devolvió ${maxH}p, probando siguiente cliente...")
+            Log.i(TAG, "YouTube strategy=${strategy.name} devolvió máx ${maxH}p, buscando cliente con HD...")
           }
         } catch (e: Exception) {
           if (rawOut.isBlank()) lastException = e
           Log.w(TAG, "extractMediaInfo fallo (strategy=${strategy.name}): ${buildCauseChain(e)}")
-          if (!didForceUpdate && isRetryableExtractorError(e)) {
+          if (!didForceUpdate && isRetryableYouTubeError(e)) {
             didForceUpdate = true
             if (maybeUpdateYtDlp(context, force = true)) {
               continue
@@ -495,6 +498,10 @@ object SnowDownloaderEngine {
           }
         }
         idx++
+      }
+
+      if (bestStrategyName != null) {
+        lastWorkingStrategyName = bestStrategyName
       }
 
       if (rawOut.isBlank()) {
@@ -513,17 +520,12 @@ object SnowDownloaderEngine {
         )
       }
 
-      if (!bestStrategyName.isNullOrBlank()) {
-        lastSuccessfulStrategyName = bestStrategyName
-      }
-
       val jsonLine = rawOut.lineSequence().lastOrNull { it.trim().startsWith("{") } ?: rawOut
       val root = JSONObject(jsonLine)
       val type = root.optString("_type", "video")
-      val platform = "YouTube"
-      val hostDomain = Uri.parse(url).host ?: "youtube.com"
+      val hostDomain = Uri.parse(normalized).host ?: "youtube.com"
 
-      // Caso 1: Playlist de YouTube
+      // Caso 1: Lista de reproducción de YouTube
       if (type == "playlist" || root.has("entries")) {
         val entriesArr = root.optJSONArray("entries") ?: JSONArray()
         val items = mutableListOf<Map<String, Any?>>()
@@ -531,19 +533,24 @@ object SnowDownloaderEngine {
           val entry = entriesArr.optJSONObject(i) ?: continue
           val entryId = entry.optString("id", "item_$i")
           val entryTitle = entry.optString("title", "Elemento ${i + 1}")
+          if (entryTitle == "[Deleted video]" || entryTitle == "[Private video]") continue
           val entryDuration = entry.optDouble("duration", 0.0).takeIf { !it.isNaN() } ?: 0.0
-          val entryUrl = if (entryId.isNotBlank() && !entryId.startsWith("item_")) {
-            "https://www.youtube.com/watch?v=$entryId"
-          } else {
-            entry.optString("webpage_url").ifBlank { entry.optString("url", url) }
+          val rawEntryUrl = entry.optString("url").ifBlank { entry.optString("webpage_url") }
+          val entryUrl = when {
+            rawEntryUrl.startsWith("http://") || rawEntryUrl.startsWith("https://") -> normalizeYouTubeUrl(rawEntryUrl)
+            entryId.isNotBlank() -> "https://www.youtube.com/watch?v=$entryId"
+            else -> normalized
           }
-          val thumb = extractBestThumbnail(entry)
+          val thumb = extractBestThumbnail(entry) ?: if (entryId.length == 11) {
+            "https://i.ytimg.com/vi/$entryId/hqdefault.jpg"
+          } else null
+
           items.add(
             mapOf(
               "id" to entryId,
-              "index" to (i + 1),
+              "index" to (items.size + 1),
               "title" to entryTitle,
-              "artist" to entry.optString("uploader", entry.optString("channel", platform)),
+              "artist" to entry.optString("uploader", entry.optString("channel", platformLabel)),
               "duration" to entryDuration,
               "thumbnail" to thumb,
               "url" to entryUrl
@@ -556,13 +563,13 @@ object SnowDownloaderEngine {
           "isPlaylist" to true,
           "isAudioOnly" to false,
           "extractionSource" to "yt-dlp",
-          "title" to root.optString("title", "Lista de reproducción"),
-          "uploader" to root.optString("uploader", platform),
+          "title" to root.optString("title", "Lista de YouTube"),
+          "uploader" to root.optString("uploader", platformLabel),
           "domain" to hostDomain,
-          "platform" to platform,
+          "platform" to platformLabel,
           "thumbnail" to (extractBestThumbnail(root) ?: items.firstOrNull()?.get("thumbnail")),
           "duration" to 0.0,
-          "url" to url,
+          "url" to normalized,
           "directStreamUrl" to null,
           "previewStreamUrl" to null,
           "previewHeaders" to emptyMap<String, String>(),
@@ -582,12 +589,12 @@ object SnowDownloaderEngine {
         "isAudioOnly" to previewInfo.isAudioOnly,
         "extractionSource" to "yt-dlp",
         "title" to root.optString("title", "Sin título"),
-        "uploader" to root.optString("uploader", root.optString("channel", platform)),
+        "uploader" to root.optString("uploader", root.optString("channel", platformLabel)),
         "domain" to hostDomain,
-        "platform" to platform,
+        "platform" to platformLabel,
         "thumbnail" to extractBestThumbnail(root),
         "duration" to (root.optDouble("duration", 0.0).takeIf { !it.isNaN() } ?: 0.0),
-        "url" to root.optString("webpage_url", url),
+        "url" to normalizeYouTubeUrl(root.optString("webpage_url", normalized)),
         "directStreamUrl" to null,
         "previewStreamUrl" to previewInfo.streamUrl,
         "previewHeaders" to previewInfo.headers,
@@ -722,6 +729,7 @@ object SnowDownloaderEngine {
     return PreviewStreamSelection(false, fallback, rootHeaders)
   }
 
+  // Extrae todos los formatos de YouTube ordenados de menor a mayor calidad
   private fun parseFormats(root: JSONObject): Pair<List<Map<String, Any?>>, List<Map<String, Any?>>> {
     val formats = root.optJSONArray("formats") ?: JSONArray()
     val duration = root.optDouble("duration", 0.0).takeIf { !it.isNaN() } ?: 0.0
@@ -787,8 +795,11 @@ object SnowDownloaderEngine {
           } else {
             estimatedSize
           }
-          val selector =
+          val selector = if (height >= 480) {
+            "bestvideo[height<=${height}][height>=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${height}][height>=480]+bestaudio/best[height<=${height}][height>=480]/best[height<=${height}]"
+          } else {
             "bestvideo[height<=${height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best"
+          }
           videoByHeight[height] = mutableMapOf(
             "id" to "video_${height}_${formatId}",
             "formatId" to selector,
@@ -817,7 +828,7 @@ object SnowDownloaderEngine {
   private fun buildStandardPlaylistAudioFormats(): List<Map<String, Any?>> = listOf(
     mapOf(
       "id" to "std_audio_64",
-      "formatId" to "bestaudio[ext=m4a]/bestaudio/best",
+      "formatId" to "worstaudio/bestaudio",
       "mediaType" to "audio",
       "label" to "Rápido (64 kbps)",
       "ext" to "mp3",
@@ -900,7 +911,7 @@ object SnowDownloaderEngine {
     )
   )
 
-  // Ejecuta una descarga exclusivamente de YouTube mediante yt-dlp + FFmpeg
+  // Descarga exclusivamente desde YouTube usando únicamente yt-dlp (+ FFmpeg) y exporta a la carpeta destino
   fun downloadMedia(
     context: Context,
     taskId: String,
@@ -913,22 +924,12 @@ object SnowDownloaderEngine {
     directStreamUrl: String? = null,
     onProgress: (Float, Long, String) -> Unit
   ): Map<String, Any?> {
-    val unwrapped = unwrapGoogleRedirect(rawUrl)
-    if (!isAllowedUrl(unwrapped)) {
+    val url = normalizeYouTubeUrl(rawUrl)
+    if (!isAllowedYouTubeUrl(url)) {
       return mapOf(
         "ok" to false,
         "errorCode" to "UNSUPPORTED_URL",
-        "errorMessage" to "Solo se admiten descargas desde YouTube (youtube.com, youtu.be o music.youtube.com)."
-      )
-    }
-
-    val url = normalizeYouTubeUrl(unwrapped)
-
-    if (!hasStorageWritePermission(context)) {
-      return mapOf(
-        "ok" to false,
-        "errorCode" to "PERMISSION_DENIED",
-        "errorMessage" to "Permiso de almacenamiento no concedido. Selecciona tu carpeta de descargas para guardar archivos."
+        "errorMessage" to "Solo se permiten descargas de YouTube mediante yt-dlp."
       )
     }
 
@@ -936,38 +937,35 @@ object SnowDownloaderEngine {
       return mapOf(
         "ok" to false,
         "errorCode" to "NO_INTERNET",
-        "errorMessage" to "Sin conexión a internet. Conéctate a una red e intenta reanudar."
+        "errorMessage" to "Sin conexión a internet. Verifica tu red e intenta de nuevo."
       )
     }
 
-    val freeBytes = getAvailableSpaceBytes(context.cacheDir)
-    if (freeBytes < 25L * 1024L * 1024L) {
+    val freeSpace = getAvailableSpaceBytes(context.cacheDir)
+    if (freeSpace < 25L * 1024L * 1024L) {
       return mapOf(
         "ok" to false,
         "errorCode" to "NO_SPACE",
-        "errorMessage" to "Espacio insuficiente en el almacenamiento interno. Libera memoria e intenta de nuevo."
+        "errorMessage" to "Espacio insuficiente en el dispositivo para completar la descarga."
       )
     }
 
-    val safeTaskDir = taskId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-    val tempDir = File(File(context.cacheDir, "snow_dl_tmp"), safeTaskDir).apply {
-      if (exists()) deleteRecursively()
-      mkdirs()
-    }
+    val tempDir = File(context.cacheDir, "snow_dl_${taskId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}")
+    if (tempDir.exists()) tempDir.deleteRecursively()
+    tempDir.mkdirs()
 
     return try {
       ensureInitialized(context)
 
+      val strategies = buildYouTubeStrategies()
       var lastError: Exception? = null
-      var didForceUpdate = false
       var succeeded = false
+      var didForceUpdate = false
 
-      val strategies = buildYouTubeStrategies(prioritizeLastSuccess = true)
       var idx = 0
       while (idx < strategies.size) {
         val strategy = strategies[idx]
         tempDir.listFiles()?.forEach { it.deleteRecursively() }
-
         try {
           runYtDlpDownloadRequest(
             targetUrl = url,
@@ -979,45 +977,19 @@ object SnowDownloaderEngine {
             strategy = strategy,
             onProgress = onProgress
           )
-          succeeded = findDownloadedTempFile(tempDir) != null
-          if (succeeded) {
-            lastSuccessfulStrategyName = strategy.name
-            lastError = null
+          if (findDownloadedTempFile(tempDir) != null) {
+            lastWorkingStrategyName = strategy.name
+            succeeded = true
             break
           }
         } catch (e: Exception) {
           lastError = e
-          val rawErr = buildCauseChain(e).lowercase(Locale.US)
-          Log.w(TAG, "downloadMedia fallo (strategy=${strategy.name}): $rawErr")
-          if (rawErr.contains("canceled") || rawErr.contains("cancelled") || rawErr.contains("destroyed")) {
+          val msgLow = buildCauseChain(e).lowercase(Locale.US)
+          if (msgLow.contains("canceled") || msgLow.contains("cancelled") || msgLow.contains("destroyed")) {
             throw e
           }
-
-          // En el último cliente, si el selector de resolución fue estricto, reintenta con selector flexible
-          if (idx == strategies.lastIndex && rawErr.contains("requested format is not available")) {
-            try {
-              tempDir.listFiles()?.forEach { it.deleteRecursively() }
-              runYtDlpDownloadRequest(
-                targetUrl = url,
-                tempDir = tempDir,
-                taskId = taskId,
-                formatId = if (mediaType == "audio") "bestaudio/best" else "best[ext=mp4]/best",
-                mediaType = mediaType,
-                audioQuality = audioQuality,
-                strategy = strategy,
-                onProgress = onProgress
-              )
-              succeeded = findDownloadedTempFile(tempDir) != null
-              if (succeeded) {
-                lastError = null
-                break
-              }
-            } catch (fallbackFmtErr: Exception) {
-              lastError = fallbackFmtErr
-            }
-          }
-
-          if (!didForceUpdate && isRetryableExtractorError(e)) {
+          Log.w(TAG, "downloadMedia fallo (strategy=${strategy.name}): ${buildCauseChain(e)}")
+          if (!didForceUpdate && isRetryableYouTubeError(e)) {
             didForceUpdate = true
             if (maybeUpdateYtDlp(context, force = true)) {
               continue
@@ -1035,7 +1007,7 @@ object SnowDownloaderEngine {
         ?: return mapOf(
           "ok" to false,
           "errorCode" to "EMPTY_OUTPUT",
-          "errorMessage" to "No se generó el archivo de salida tras la descarga."
+          "errorMessage" to "yt-dlp no generó el archivo de salida tras la descarga."
         )
 
       val exported = exportDownloadedFile(
@@ -1079,7 +1051,7 @@ object SnowDownloaderEngine {
     formatId: String,
     mediaType: String,
     audioQuality: String?,
-    strategy: ExtractionStrategy,
+    strategy: YouTubeClientStrategy,
     onProgress: (Float, Long, String) -> Unit
   ) {
     val request = YoutubeDLRequest(targetUrl).apply {
@@ -1088,8 +1060,6 @@ object SnowDownloaderEngine {
       addOption("--no-check-certificates")
       addOption("--geo-bypass")
       addOption("--force-ipv4")
-      addOption("--socket-timeout", "15")
-      addOption("--extractor-retries", "2")
       addOption("--retries", "3")
       addOption("--fragment-retries", "3")
       addOption("--newline")
@@ -1400,22 +1370,21 @@ object SnowDownloaderEngine {
         Pair("PERMISSION_DENIED", "Permiso de escritura denegado en la ruta de destino.")
 
       raw.contains("requested format is not available") ->
-        Pair("FORMAT_UNAVAILABLE", "La calidad elegida no está disponible en YouTube. Prueba otra opción.")
+        Pair("FORMAT_UNAVAILABLE", "La calidad elegida no está disponible en YouTube para este video. Prueba otra calidad.")
 
       raw.contains("403") || raw.contains("forbidden") ->
         Pair(
           "HTTP_403",
-          "YouTube bloqueó temporalmente este flujo (HTTP 403). Intenta nuevamente o prueba otra calidad."
+          "YouTube rechazó temporalmente la descarga (HTTP 403). Reintenta o elige otra calidad."
         )
 
-      raw.contains("login required") ||
-        raw.contains("empty media response") ||
-        raw.contains("confirm you're not a bot") ||
+      raw.contains("confirm you're not a bot") ||
         raw.contains("sign in") ||
+        raw.contains("login required") ||
         raw.contains("cookies") ->
         Pair(
           "LOGIN_REQUIRED",
-          "YouTube activó verificación anti-bot temporal para tu red. Reintenta en unos segundos o cambia de red."
+          "YouTube bloqueó temporalmente esta petición con verificación anti-bot. Intenta de nuevo en unos momentos."
         )
 
       raw.contains("private video") ||
@@ -1428,7 +1397,7 @@ object SnowDownloaderEngine {
         Pair("RATE_LIMITED", "YouTube limitó temporalmente las peticiones (HTTP 429). Intenta más tarde.")
 
       raw.contains("unsupported url") ->
-        Pair("UNSUPPORTED_URL", "Solo se admiten enlaces de YouTube mediante yt-dlp.")
+        Pair("UNSUPPORTED_URL", "URL de YouTube no reconocida por yt-dlp.")
 
       else ->
         Pair("UNKNOWN", "Error de yt-dlp: ${fullMsg.take(220)}")

@@ -1,515 +1,578 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+    forwardRef,
+    useCallback,
+    useEffect,
+    useImperativeHandle,
+    useMemo,
+    useRef,
+    useState,
+} from 'react';
 import {
     Animated,
     LayoutChangeEvent,
     PanResponder,
+    Platform,
     StyleSheet,
     Text,
     View,
 } from 'react-native';
 
-export type FastScrollMode = 'time' | 'alpha' | 'none';
+export type FastScrollMode = 'date' | 'alphabet' | 'none';
 
-export interface FastScrollAnchor {
+export interface FastScrollSection {
     key: string;
-    railLabel: string;
-    calloutTitle: string;
-    calloutSubtitle?: string;
-    startOffset: number;
-    endOffset: number;
+    label: string;
+    shortLabel: string;
+    offset: number;
+    rowIndex: number;
+}
+
+export interface FastScrollAssistItem {
+    key: string;
+    label: string;
+    shortLabel: string;
+    targetOffset: number;
     hasItems: boolean;
-    fallbackOffset: number;
+}
+
+export interface FastScrollPillHandle {
+    syncScrollOffset: (offsetY: number) => void;
 }
 
 interface FastScrollPillProps {
     mode: FastScrollMode;
-    anchors: FastScrollAnchor[];
-    totalContentHeight: number;
-    viewportHeight: number;
-    scrollProgressAnim: Animated.Value;
-    onScrubToOffset: (offset: number) => void;
-    onScrubStateChange?: (scrubbing: boolean) => void;
+    sections: FastScrollSection[];
+    assistItems: FastScrollAssistItem[];
+    maxScrollOffset: number;
     isLightText: boolean;
-    fgColor: string;
-    mutedColor: string;
+    onJumpToOffset: (offset: number) => void;
+    onDragStateChange?: (dragging: boolean) => void;
 }
 
-const THUMB_HEIGHT = 44;
-const THUMB_WIDTH = 22;
-const MAX_VISIBLE_TIME_RAIL_LABELS = 14;
+const THUMB_HEIGHT = 46;
+const RAIL_VERTICAL_PADDING = 10;
 
-function clamp(value: number, min: number, max: number): number {
-    if (value < min) return min;
-    if (value > max) return max;
-    return value;
-}
-
-// Convierte un desplazamiento vertical real de FlatList (px) a progreso 0..1 sobre la barra de índice
-export function offsetToRailProgress(
-    offset: number,
-    anchors: FastScrollAnchor[],
-    maxScrollOffset: number
-): number {
-    if (anchors.length === 0) return 0;
-    if (maxScrollOffset <= 0 || offset <= 0) return 0;
-    if (offset >= maxScrollOffset) return 1;
-
-    // Busca el ancla poblada que contiene este offset
-    let matchedIdx = -1;
-    for (let i = 0; i < anchors.length; i++) {
-        const a = anchors[i];
-        if (!a.hasItems) continue;
-        if (offset >= a.startOffset && offset < a.endOffset) {
-            matchedIdx = i;
-            break;
-        }
-        if (offset >= a.startOffset) {
-            matchedIdx = i;
+// Búsqueda binaria O(log M) para ubicar qué sección (mes o letra) corresponde a un desplazamiento Y exacto
+function findSectionAtOffset(
+    sections: FastScrollSection[],
+    offsetY: number
+): FastScrollSection | null {
+    if (sections.length === 0) return null;
+    let lo = 0;
+    let hi = sections.length - 1;
+    let best = 0;
+    const probe = offsetY + 24;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (sections[mid].offset <= probe) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
         }
     }
-
-    if (matchedIdx < 0) return 0;
-    const anchor = anchors[matchedIdx];
-    const span = Math.max(1, anchor.endOffset - anchor.startOffset);
-    const within = clamp((offset - anchor.startOffset) / span, 0, 1);
-    return clamp((matchedIdx + within) / anchors.length, 0, 1);
+    return sections[best];
 }
 
-// Convierte una posición normalizada 0..1 del dedo en el destino exacto (px) y ancla activa
-function railProgressToTarget(
-    ratio: number,
-    anchors: FastScrollAnchor[],
-    maxScrollOffset: number
-): { targetOffset: number; anchor: FastScrollAnchor; anchorIdx: number } {
-    const clampedRatio = clamp(ratio, 0, 1);
-    const count = anchors.length;
-    const exactSlot = clampedRatio * count;
-    const anchorIdx = clamp(Math.floor(exactSlot), 0, count - 1);
-    const withinSlot = clamp(exactSlot - anchorIdx, 0, 1);
-    const anchor = anchors[anchorIdx];
-
-    let rawOffset: number;
-    if (anchor.hasItems) {
-        const span = Math.max(0, anchor.endOffset - anchor.startOffset);
-        rawOffset = anchor.startOffset + withinSlot * span;
-    } else {
-        rawOffset = anchor.fallbackOffset;
-    }
-
-    const targetOffset = clamp(rawOffset, 0, Math.max(0, maxScrollOffset));
-    return { targetOffset, anchor, anchorIdx };
-}
-
-export const FastScrollPill: React.FC<FastScrollPillProps> = React.memo(
-    ({
-        mode,
-        anchors,
-        totalContentHeight,
-        viewportHeight,
-        scrollProgressAnim,
-        onScrubToOffset,
-        onScrubStateChange,
-        isLightText,
-        fgColor,
-        mutedColor,
-    }) => {
-        const railRef = useRef<React.ComponentRef<typeof View>>(null);
-        const [trackHeight, setTrackHeight] = useState<number>(0);
-        const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
-        const [activeAnchorIdx, setActiveAnchorIdx] = useState<number>(0);
-
-        const railMetricsRef = useRef<{ pageY: number; height: number }>({ pageY: 0, height: 0 });
-        const anchorsRef = useRef<FastScrollAnchor[]>(anchors);
-        anchorsRef.current = anchors;
-
-        const maxScrollOffset = Math.max(0, totalContentHeight - viewportHeight);
-        const maxScrollOffsetRef = useRef<number>(maxScrollOffset);
-        maxScrollOffsetRef.current = maxScrollOffset;
-
-        const onScrubToOffsetRef = useRef(onScrubToOffset);
-        onScrubToOffsetRef.current = onScrubToOffset;
-
-        const onScrubStateChangeRef = useRef(onScrubStateChange);
-        onScrubStateChangeRef.current = onScrubStateChange;
-
-        const calloutOpacity = useRef(new Animated.Value(0)).current;
-        const lastAnchorIdxRef = useRef<number>(-1);
-        const lastSentOffsetRef = useRef<number>(-1);
-
-        const measureRail = useCallback(() => {
-            railRef.current?.measureInWindow((_x: number, y: number, _w: number, h: number) => {
-                if (typeof y === 'number' && typeof h === 'number' && h > 0) {
-                    railMetricsRef.current = { pageY: y, height: h };
-                }
-            });
-        }, []);
-
-        const handleRailLayout = useCallback(
-            (e: LayoutChangeEvent) => {
-                const h = e.nativeEvent.layout.height;
-                if (h > 0) {
-                    setTrackHeight(h);
-                    railMetricsRef.current.height = h;
-                    requestAnimationFrame(measureRail);
-                }
+// Píldora arrastrable de indexación rápida tipo libro en el borde derecho del scroll
+export const FastScrollPill = React.memo(
+    forwardRef<FastScrollPillHandle, FastScrollPillProps>(
+        (
+            {
+                mode,
+                sections,
+                assistItems,
+                maxScrollOffset,
+                isLightText,
+                onJumpToOffset,
+                onDragStateChange,
             },
-            [measureRail]
-        );
+            ref
+        ) => {
+            const railRef = useRef<React.ComponentRef<typeof View>>(null);
+            const railHeightRef = useRef<number>(0);
+            const railPageYRef = useRef<number>(0);
+            const [railHeight, setRailHeight] = useState<number>(0);
 
-        useEffect(() => {
-            Animated.timing(calloutOpacity, {
-                toValue: isScrubbing ? 1 : 0,
-                duration: isScrubbing ? 90 : 170,
-                useNativeDriver: true,
-            }).start();
-        }, [isScrubbing, calloutOpacity]);
+            const [dragging, setDragging] = useState<boolean>(false);
+            const [activeLabel, setActiveLabel] = useState<string>('');
+            const [activeAssistKey, setActiveAssistKey] = useState<string | null>(null);
 
-        const applyTouchAtLocalY = useCallback(
-            (localY: number) => {
-                const list = anchorsRef.current;
-                if (list.length === 0) return;
+            const draggingRef = useRef<boolean>(false);
+            const activeLabelRef = useRef<string>('');
+            const activeAssistKeyRef = useRef<string | null>(null);
+            const pendingJumpOffsetRef = useRef<number | null>(null);
+            const rafJumpRef = useRef<number | null>(null);
+            const hideCalloutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-                const h = Math.max(THUMB_HEIGHT + 1, railMetricsRef.current.height);
-                const usable = Math.max(1, h - THUMB_HEIGHT);
-                const ratio = clamp((localY - THUMB_HEIGHT / 2) / usable, 0, 1);
+            // Posición vertical animada de la píldora (sin re-renders durante el scroll normal de la lista)
+            const thumbTopAnim = useRef(new Animated.Value(0)).current;
+            const calloutOpacityAnim = useRef(new Animated.Value(0)).current;
 
-                scrollProgressAnim.setValue(ratio);
+            // Referencias siempre actualizadas para que PanResponder no se recree en cada render
+            const modeRef = useRef(mode);
+            modeRef.current = mode;
+            const sectionsRef = useRef(sections);
+            sectionsRef.current = sections;
+            const assistItemsRef = useRef(assistItems);
+            assistItemsRef.current = assistItems;
+            const maxScrollRef = useRef(maxScrollOffset);
+            maxScrollRef.current = maxScrollOffset;
+            const onJumpRef = useRef(onJumpToOffset);
+            onJumpRef.current = onJumpToOffset;
+            const onDragChangeRef = useRef(onDragStateChange);
+            onDragChangeRef.current = onDragStateChange;
 
-                const { targetOffset, anchorIdx } = railProgressToTarget(
-                    ratio,
-                    list,
-                    maxScrollOffsetRef.current
-                );
+            useEffect(() => {
+                return () => {
+                    if (rafJumpRef.current !== null) {
+                        cancelAnimationFrame(rafJumpRef.current);
+                    }
+                    if (hideCalloutTimerRef.current) {
+                        clearTimeout(hideCalloutTimerRef.current);
+                    }
+                };
+            }, []);
 
-                if (anchorIdx !== lastAnchorIdxRef.current) {
-                    lastAnchorIdxRef.current = anchorIdx;
-                    setActiveAnchorIdx(anchorIdx);
-                }
+            const measureRailWindow = useCallback(() => {
+                railRef.current?.measureInWindow((_x, y, _w, h) => {
+                    if (typeof y === 'number' && !Number.isNaN(y)) {
+                        railPageYRef.current = y;
+                    }
+                    if (typeof h === 'number' && h > 0) {
+                        railHeightRef.current = h;
+                    }
+                });
+            }, []);
 
-                if (Math.abs(targetOffset - lastSentOffsetRef.current) >= 1) {
-                    lastSentOffsetRef.current = targetOffset;
-                    onScrubToOffsetRef.current(targetOffset);
-                }
-            },
-            [scrollProgressAnim]
-        );
+            const handleRailLayout = useCallback(
+                (e: LayoutChangeEvent) => {
+                    const h = e.nativeEvent.layout.height;
+                    if (h > 0 && h !== railHeightRef.current) {
+                        railHeightRef.current = h;
+                        setRailHeight(h);
+                    }
+                    measureRailWindow();
+                },
+                [measureRailWindow]
+            );
 
-        const panResponder = useMemo(
-            () =>
-                PanResponder.create({
-                    onStartShouldSetPanResponder: () => true,
-                    onStartShouldSetPanResponderCapture: () => true,
-                    onMoveShouldSetPanResponder: () => true,
-                    onMoveShouldSetPanResponderCapture: () => true,
-                    onPanResponderTerminationRequest: () => false,
-                    onPanResponderGrant: (evt) => {
-                        setIsScrubbing(true);
-                        onScrubStateChangeRef.current?.(true);
-                        lastSentOffsetRef.current = -1;
-                        const { pageY, locationY } = evt.nativeEvent;
-                        // Recalcula pageY exacto del riel usando la relación pageY - locationY del toque inicial
-                        if (typeof pageY === 'number' && typeof locationY === 'number') {
-                            railMetricsRef.current.pageY = pageY - locationY;
-                        }
-                        applyTouchAtLocalY(locationY);
-                    },
-                    onPanResponderMove: (evt, gestureState) => {
-                        const rawPageY =
-                            typeof evt.nativeEvent.pageY === 'number'
-                                ? evt.nativeEvent.pageY
-                                : gestureState.moveY;
-                        const localY = rawPageY - railMetricsRef.current.pageY;
-                        applyTouchAtLocalY(localY);
-                    },
-                    onPanResponderRelease: () => {
-                        setIsScrubbing(false);
-                        onScrubStateChangeRef.current?.(false);
-                    },
-                    onPanResponderTerminate: () => {
-                        setIsScrubbing(false);
-                        onScrubStateChangeRef.current?.(false);
+            // Sincronización imperativa 60fps desde FlatList.onScroll sin provocar re-renders de React
+            useImperativeHandle(
+                ref,
+                () => ({
+                    syncScrollOffset: (offsetY: number) => {
+                        if (draggingRef.current) return;
+                        const h = railHeightRef.current;
+                        const usableTrack = Math.max(0, h - THUMB_HEIGHT);
+                        const maxScroll = maxScrollRef.current;
+                        const ratio =
+                            maxScroll > 0
+                                ? Math.max(0, Math.min(1, offsetY / maxScroll))
+                                : 0;
+                        thumbTopAnim.setValue(ratio * usableTrack);
                     },
                 }),
-            [applyTouchAtLocalY]
-        );
+                [thumbTopAnim]
+            );
 
-        // Etiquetas de asistencia visibles sobre el riel (en tiempo limita a 14 marcas limpias si hay muchos meses)
-        const visibleRailItems = useMemo(() => {
-            if (anchors.length === 0) return [];
-            if (mode === 'alpha' || anchors.length <= MAX_VISIBLE_TIME_RAIL_LABELS) {
-                return anchors.map((a, index) => ({ anchor: a, index }));
-            }
-            const result: { anchor: FastScrollAnchor; index: number }[] = [];
-            const step = (anchors.length - 1) / (MAX_VISIBLE_TIME_RAIL_LABELS - 1);
-            let prevIndex = -1;
-            for (let i = 0; i < MAX_VISIBLE_TIME_RAIL_LABELS; i++) {
-                const idx = Math.round(i * step);
-                if (idx !== prevIndex && anchors[idx]) {
-                    result.push({ anchor: anchors[idx], index: idx });
-                    prevIndex = idx;
+            const scheduleJump = useCallback((offset: number) => {
+                const clamped = Math.max(0, Math.min(maxScrollRef.current, offset));
+                pendingJumpOffsetRef.current = clamped;
+                if (rafJumpRef.current === null) {
+                    rafJumpRef.current = requestAnimationFrame(() => {
+                        rafJumpRef.current = null;
+                        const target = pendingJumpOffsetRef.current;
+                        if (target !== null) {
+                            onJumpRef.current(target);
+                        }
+                    });
                 }
-            }
-            return result;
-        }, [anchors, mode]);
+            }, []);
 
-        if (mode === 'none' || anchors.length === 0) {
-            return null;
-        }
+            const applyTouchLocalY = useCallback(
+                (localY: number) => {
+                    const h = railHeightRef.current;
+                    if (h <= 0) return;
 
-        const usableTrack = Math.max(1, trackHeight - THUMB_HEIGHT);
-        const thumbTranslateY = scrollProgressAnim.interpolate({
-            inputRange: [0, 1],
-            outputRange: [0, usableTrack],
-            extrapolate: 'clamp',
-        });
+                    const clampedY = Math.max(0, Math.min(h, localY));
+                    const ratio = h > 1 ? clampedY / h : 0;
+                    const usableTrack = Math.max(0, h - THUMB_HEIGHT);
+                    thumbTopAnim.setValue(ratio * usableTrack);
 
-        const activeAnchor = anchors[clamp(activeAnchorIdx, 0, anchors.length - 1)] ?? anchors[0];
+                    const currentMode = modeRef.current;
+                    const currentAssist = assistItemsRef.current;
+                    const currentSections = sectionsRef.current;
+                    const maxScroll = maxScrollRef.current;
 
-        const pillBg = isScrubbing
-            ? isLightText
-                ? '#FFFFFF'
-                : '#111827'
-            : isLightText
-              ? 'rgba(255, 255, 255, 0.24)'
-              : 'rgba(17, 24, 39, 0.22)';
-        const pillBorder = isScrubbing
-            ? isLightText
-                ? '#FFFFFF'
-                : '#111827'
-            : isLightText
-              ? 'rgba(255, 255, 255, 0.42)'
-              : 'rgba(17, 24, 39, 0.34)';
-        const gripColor = isScrubbing
-            ? isLightText
-                ? '#000000'
-                : '#FFFFFF'
-            : isLightText
-              ? 'rgba(255, 255, 255, 0.92)'
-              : 'rgba(17, 24, 39, 0.85)';
+                    if (currentMode === 'alphabet' && currentAssist.length > 0) {
+                        const idx = Math.min(
+                            currentAssist.length - 1,
+                            Math.max(0, Math.floor(ratio * currentAssist.length))
+                        );
+                        const chosen = currentAssist[idx];
+                        if (chosen) {
+                            if (activeLabelRef.current !== chosen.label) {
+                                activeLabelRef.current = chosen.label;
+                                setActiveLabel(chosen.label);
+                            }
+                            if (activeAssistKeyRef.current !== chosen.key) {
+                                activeAssistKeyRef.current = chosen.key;
+                                setActiveAssistKey(chosen.key);
+                            }
+                            scheduleJump(chosen.targetOffset);
+                        }
+                        return;
+                    }
 
-        const calloutBg = isLightText ? '#FFFFFF' : '#111827';
-        const calloutText = isLightText ? '#000000' : '#FFFFFF';
-        const calloutSubText = isLightText ? 'rgba(0,0,0,0.6)' : 'rgba(255,255,255,0.68)';
+                    if (currentMode === 'date') {
+                        const targetOffset =
+                            maxScroll > 0 ? ratio * maxScroll : 0;
+                        const matchedSection = findSectionAtOffset(
+                            currentSections,
+                            targetOffset
+                        );
+                        const nextLabel =
+                            matchedSection?.label ??
+                            currentAssist[0]?.label ??
+                            '';
+                        if (nextLabel && activeLabelRef.current !== nextLabel) {
+                            activeLabelRef.current = nextLabel;
+                            setActiveLabel(nextLabel);
+                        }
+                        if (
+                            matchedSection &&
+                            activeAssistKeyRef.current !== matchedSection.key
+                        ) {
+                            activeAssistKeyRef.current = matchedSection.key;
+                            setActiveAssistKey(matchedSection.key);
+                        }
+                        scheduleJump(targetOffset);
+                    }
+                },
+                [scheduleJump, thumbTopAnim]
+            );
 
-        return (
-            <View pointerEvents="box-none" style={styles.overlay}>
-                {/* Burbuja flotante de índice tipo libro (sigue verticalmente a la píldora al arrastrar) */}
-                <Animated.View
-                    pointerEvents="none"
-                    style={[
-                        styles.calloutAnchor,
-                        {
-                            opacity: calloutOpacity,
-                            transform: [{ translateY: thumbTranslateY }],
+            const endDrag = useCallback(() => {
+                draggingRef.current = false;
+                setDragging(false);
+                onDragChangeRef.current?.(false);
+                if (hideCalloutTimerRef.current) {
+                    clearTimeout(hideCalloutTimerRef.current);
+                }
+                hideCalloutTimerRef.current = setTimeout(() => {
+                    Animated.timing(calloutOpacityAnim, {
+                        toValue: 0,
+                        duration: 160,
+                        useNativeDriver: true,
+                    }).start(() => {
+                        if (!draggingRef.current) {
+                            activeAssistKeyRef.current = null;
+                            setActiveAssistKey(null);
+                        }
+                    });
+                }, 130);
+            }, [calloutOpacityAnim]);
+
+            const panResponder = useMemo(
+                () =>
+                    PanResponder.create({
+                        onStartShouldSetPanResponder: () => true,
+                        onStartShouldSetPanResponderCapture: () => true,
+                        onMoveShouldSetPanResponder: () => true,
+                        onMoveShouldSetPanResponderCapture: () => true,
+                        onPanResponderTerminationRequest: () => false,
+                        onShouldBlockNativeResponder: () => true,
+                        onPanResponderGrant: (evt) => {
+                            if (hideCalloutTimerRef.current) {
+                                clearTimeout(hideCalloutTimerRef.current);
+                            }
+                            draggingRef.current = true;
+                            setDragging(true);
+                            onDragChangeRef.current?.(true);
+
+                            Animated.timing(calloutOpacityAnim, {
+                                toValue: 1,
+                                duration: 90,
+                                useNativeDriver: true,
+                            }).start();
+
+                            const pageY = evt.nativeEvent.pageY;
+                            const fallbackLocalY = evt.nativeEvent.locationY;
+                            railRef.current?.measureInWindow((_x, y, _w, h) => {
+                                if (typeof h === 'number' && h > 0) {
+                                    railHeightRef.current = h;
+                                }
+                                if (typeof y === 'number' && !Number.isNaN(y) && Platform.OS !== 'web') {
+                                    railPageYRef.current = y;
+                                    applyTouchLocalY(pageY - y);
+                                } else if (typeof pageY === 'number' && railPageYRef.current > 0) {
+                                    applyTouchLocalY(pageY - railPageYRef.current);
+                                } else {
+                                    applyTouchLocalY(fallbackLocalY);
+                                }
+                            });
                         },
-                    ]}
-                >
-                    <View
+                        onPanResponderMove: (evt, gestureState) => {
+                            const moveY =
+                                gestureState.moveY > 0
+                                    ? gestureState.moveY
+                                    : evt.nativeEvent.pageY;
+                            if (railPageYRef.current > 0 || moveY > 0) {
+                                applyTouchLocalY(moveY - railPageYRef.current);
+                            } else {
+                                applyTouchLocalY(evt.nativeEvent.locationY);
+                            }
+                        },
+                        onPanResponderRelease: () => endDrag(),
+                        onPanResponderTerminate: () => endDrag(),
+                    }),
+                [applyTouchLocalY, calloutOpacityAnim, endDrag]
+            );
+
+            // Para cualquier otro criterio de ordenamiento (más reproducida, duración), retirar completamente la píldora
+            if (mode === 'none' || sections.length === 0) {
+                return null;
+            }
+
+            // Paleta neutra de alto contraste acorde al tema claro u oscuro de Snow Beats
+            const pillFill = isLightText
+                ? dragging
+                    ? '#FFFFFF'
+                    : 'rgba(255, 255, 255, 0.88)'
+                : dragging
+                    ? '#111111'
+                    : 'rgba(17, 17, 17, 0.86)';
+            const pillBorder = isLightText
+                ? 'rgba(0, 0, 0, 0.25)'
+                : 'rgba(255, 255, 255, 0.25)';
+            const pillGripColor = isLightText ? '#111111' : '#FFFFFF';
+            const railTrackBg = isLightText
+                ? dragging
+                    ? 'rgba(0, 0, 0, 0.52)'
+                    : 'rgba(0, 0, 0, 0.28)'
+                : dragging
+                    ? 'rgba(255, 255, 255, 0.85)'
+                    : 'rgba(255, 255, 255, 0.62)';
+            const railTrackBorder = isLightText
+                ? 'rgba(255, 255, 255, 0.14)'
+                : 'rgba(0, 0, 0, 0.14)';
+            const assistActiveColor = isLightText ? '#FFFFFF' : '#000000';
+            const assistNormalColor = isLightText
+                ? 'rgba(255, 255, 255, 0.72)'
+                : 'rgba(17, 17, 17, 0.72)';
+            const assistEmptyColor = isLightText
+                ? 'rgba(255, 255, 255, 0.28)'
+                : 'rgba(17, 17, 17, 0.26)';
+            const calloutBg = isLightText ? '#FFFFFF' : '#111111';
+            const calloutText = isLightText ? '#000000' : '#FFFFFF';
+            const calloutBorder = isLightText
+                ? 'rgba(0, 0, 0, 0.14)'
+                : 'rgba(255, 255, 255, 0.18)';
+
+            const maxCalloutY = Math.max(0, railHeight - 44);
+            const calloutTranslateY = thumbTopAnim.interpolate({
+                inputRange: [0, Math.max(1, railHeight - THUMB_HEIGHT)],
+                outputRange: [0, maxCalloutY],
+                extrapolate: 'clamp',
+            });
+
+            return (
+                <View style={styles.overlay} pointerEvents="box-none">
+                    {/* Burbuja flotante de índice tipo pestaña de libro que sigue la píldora */}
+                    <Animated.View
+                        pointerEvents="none"
                         style={[
-                            mode === 'alpha' ? styles.calloutAlphaPill : styles.calloutTimePill,
+                            styles.calloutContainer,
+                            mode === 'date' ? styles.calloutDate : styles.calloutAlpha,
                             {
                                 backgroundColor: calloutBg,
-                                borderColor: isLightText
-                                    ? 'rgba(0,0,0,0.14)'
-                                    : 'rgba(255,255,255,0.18)',
+                                borderColor: calloutBorder,
+                                opacity: calloutOpacityAnim,
+                                transform: [{ translateY: calloutTranslateY }],
                             },
                         ]}
                     >
                         <Text
                             style={[
-                                mode === 'alpha' ? styles.calloutAlphaText : styles.calloutTimeText,
-                                {
-                                    color: calloutText,
-                                    opacity: activeAnchor.hasItems ? 1 : 0.45,
-                                },
+                                styles.calloutText,
+                                mode === 'date' ? styles.calloutTextDate : styles.calloutTextAlpha,
+                                { color: calloutText },
                             ]}
                             numberOfLines={1}
                         >
-                            {activeAnchor.calloutTitle}
+                            {activeLabel}
                         </Text>
-                        {mode === 'time' && !!activeAnchor.calloutSubtitle && (
-                            <Text
-                                style={[styles.calloutSubtitle, { color: calloutSubText }]}
-                                numberOfLines={1}
-                            >
-                                {activeAnchor.calloutSubtitle}
-                            </Text>
-                        )}
-                    </View>
-                </Animated.View>
-
-                {/* Riel derecho táctil: asistencia de alfabeto o meses + píldora arrastrable */}
-                <View
-                    ref={railRef}
-                    onLayout={handleRailLayout}
-                    style={styles.railHitZone}
-                    {...panResponder.panHandlers}
-                >
-                    {/* Guía vertical de letras (idioma actual) o meses del año */}
-                    <View pointerEvents="none" style={styles.assistanceColumn}>
-                        {visibleRailItems.map(({ anchor, index }) => {
-                            const isCurrent = isScrubbing && activeAnchorIdx === index;
-                            return (
-                                <Text
-                                    key={anchor.key}
-                                    style={[
-                                        mode === 'time'
-                                            ? styles.railMonthLabel
-                                            : styles.railAlphaLabel,
-                                        {
-                                            color: isCurrent ? fgColor : mutedColor,
-                                            opacity: isCurrent
-                                                ? 1
-                                                : anchor.hasItems
-                                                  ? isScrubbing
-                                                      ? 0.9
-                                                      : 0.62
-                                                  : 0.28,
-                                            fontWeight: isCurrent ? '800' : '600',
-                                        },
-                                    ]}
-                                    numberOfLines={1}
-                                >
-                                    {anchor.railLabel}
-                                </Text>
-                            );
-                        })}
-                    </View>
-
-                    {/* Píldora arrastrable en la barra de scroll */}
-                    <Animated.View
-                        pointerEvents="none"
-                        style={[
-                            styles.thumbPill,
-                            {
-                                backgroundColor: pillBg,
-                                borderColor: pillBorder,
-                                transform: [
-                                    { translateY: thumbTranslateY },
-                                    { scaleX: isScrubbing ? 1.08 : 1 },
-                                ],
-                            },
-                        ]}
-                    >
-                        <View style={[styles.gripBar, { backgroundColor: gripColor }]} />
-                        <View style={[styles.gripBar, { backgroundColor: gripColor }]} />
-                        <View style={[styles.gripBar, { backgroundColor: gripColor }]} />
                     </Animated.View>
-                </View>
-            </View>
-        );
-    }
-);
 
-FastScrollPill.displayName = 'FastScrollPill';
+                    {/* Carril táctil derecho con asistencias (alfabeto del idioma o meses) + píldora arrastrable */}
+                    <View
+                        ref={railRef}
+                        onLayout={handleRailLayout}
+                        style={styles.touchRail}
+                        {...panResponder.panHandlers}
+                    >
+                        {/* Asistencias visuales discretas (letras del idioma o abreviaturas de meses) */}
+                        <View
+                            pointerEvents="none"
+                            style={[
+                                styles.assistRail,
+                                {
+                                    backgroundColor: railTrackBg,
+                                    borderColor: railTrackBorder,
+                                },
+                            ]}
+                        >
+                            {assistItems.map((item) => {
+                                const isActive = activeAssistKey === item.key && dragging;
+                                return (
+                                    <View key={item.key} style={styles.assistSlot}>
+                                        <Text
+                                            style={[
+                                                mode === 'date'
+                                                    ? styles.assistMonthText
+                                                    : styles.assistLetterText,
+                                                {
+                                                    color: isActive
+                                                        ? assistActiveColor
+                                                        : item.hasItems
+                                                            ? assistNormalColor
+                                                            : assistEmptyColor,
+                                                    fontWeight: isActive ? '800' : '600',
+                                                },
+                                            ]}
+                                            numberOfLines={1}
+                                        >
+                                            {item.shortLabel}
+                                        </Text>
+                                    </View>
+                                );
+                            })}
+                        </View>
+
+                        {/* Píldora táctil arrastrable en el borde derecho */}
+                        <Animated.View
+                            pointerEvents="none"
+                            style={[
+                                styles.pillHandle,
+                                {
+                                    width: dragging ? 16 : 12,
+                                    backgroundColor: pillFill,
+                                    borderColor: pillBorder,
+                                    transform: [{ translateY: thumbTopAnim }],
+                                },
+                            ]}
+                        >
+                            <View style={[styles.gripBar, { backgroundColor: pillGripColor }]} />
+                            <View style={[styles.gripBar, { backgroundColor: pillGripColor }]} />
+                            <View style={[styles.gripBar, { backgroundColor: pillGripColor }]} />
+                        </Animated.View>
+                    </View>
+                </View>
+            );
+        }
+    )
+);
 
 const styles = StyleSheet.create({
     overlay: {
         position: 'absolute',
-        top: 6,
-        bottom: 10,
+        top: RAIL_VERTICAL_PADDING,
+        bottom: RAIL_VERTICAL_PADDING,
         right: 0,
         left: 0,
         zIndex: 25,
     },
-    railHitZone: {
+    touchRail: {
         position: 'absolute',
         top: 0,
         bottom: 0,
         right: 0,
-        width: 44,
-        flexDirection: 'row',
-        alignItems: 'stretch',
-        justifyContent: 'flex-end',
+        width: 38,
+        alignItems: 'flex-end',
+        justifyContent: 'center',
     },
-    assistanceColumn: {
-        position: 'absolute',
-        top: THUMB_HEIGHT / 2 - 6,
-        bottom: THUMB_HEIGHT / 2 - 6,
-        right: THUMB_WIDTH + 4,
-        width: 24,
-        justifyContent: 'space-between',
-        alignItems: 'center',
-    },
-    railAlphaLabel: {
-        fontSize: 9,
-        lineHeight: 11,
-        textAlign: 'center',
-    },
-    railMonthLabel: {
-        fontSize: 8.5,
-        lineHeight: 11,
-        textAlign: 'right',
-    },
-    thumbPill: {
+    assistRail: {
         position: 'absolute',
         top: 0,
-        right: 3,
-        width: THUMB_WIDTH,
-        height: THUMB_HEIGHT,
-        borderRadius: THUMB_WIDTH / 2,
-        borderWidth: 1,
-        justifyContent: 'center',
+        bottom: 0,
+        right: 13,
+        width: 22,
+        borderRadius: 11,
+        borderWidth: StyleSheet.hairlineWidth,
+        paddingVertical: 4,
         alignItems: 'center',
-        gap: 3.5,
+        justifyContent: 'space-between',
+    },
+    assistSlot: {
+        flex: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    assistLetterText: {
+        fontSize: 9.5,
+        lineHeight: 11,
+    },
+    assistMonthText: {
+        fontSize: 8.5,
+        lineHeight: 10,
+        letterSpacing: -0.2,
+    },
+    pillHandle: {
+        position: 'absolute',
+        top: 0,
+        right: 2,
+        height: THUMB_HEIGHT,
+        borderRadius: 999,
+        borderWidth: StyleSheet.hairlineWidth,
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 3,
+        elevation: 4,
         shadowColor: '#000000',
         shadowOffset: { width: 0, height: 2 },
-        shadowOpacity: 0.25,
+        shadowOpacity: 0.28,
         shadowRadius: 4,
-        elevation: 4,
     },
     gripBar: {
-        width: 10,
-        height: 1.8,
+        width: 5,
+        height: 1.5,
         borderRadius: 1,
+        opacity: 0.8,
     },
-    calloutAnchor: {
+    calloutContainer: {
         position: 'absolute',
         top: 0,
-        right: 54,
-        height: THUMB_HEIGHT,
-        justifyContent: 'center',
-        alignItems: 'flex-end',
-    },
-    calloutAlphaPill: {
-        minWidth: 52,
-        height: 52,
-        borderRadius: 26,
+        right: 46,
         borderWidth: 1,
-        paddingHorizontal: 14,
-        justifyContent: 'center',
         alignItems: 'center',
+        justifyContent: 'center',
+        elevation: 8,
         shadowColor: '#000000',
         shadowOffset: { width: 0, height: 3 },
-        shadowOpacity: 0.3,
+        shadowOpacity: 0.35,
         shadowRadius: 8,
-        elevation: 6,
     },
-    calloutAlphaText: {
-        fontSize: 24,
-        fontWeight: '800',
+    calloutAlpha: {
+        minWidth: 46,
+        height: 46,
+        borderRadius: 23,
+        paddingHorizontal: 10,
     },
-    calloutTimePill: {
-        minWidth: 130,
+    calloutDate: {
+        minWidth: 118,
+        height: 40,
+        borderRadius: 20,
         paddingHorizontal: 16,
-        paddingVertical: 8,
-        borderRadius: 24,
-        borderWidth: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-        shadowColor: '#000000',
-        shadowOffset: { width: 0, height: 3 },
-        shadowOpacity: 0.3,
-        shadowRadius: 8,
-        elevation: 6,
     },
-    calloutTimeText: {
-        fontSize: 14.5,
+    calloutText: {
         fontWeight: '800',
     },
-    calloutSubtitle: {
-        fontSize: 11,
-        fontWeight: '600',
-        marginTop: 1,
+    calloutTextAlpha: {
+        fontSize: 21,
+    },
+    calloutTextDate: {
+        fontSize: 13.5,
+        letterSpacing: 0.2,
     },
 });
