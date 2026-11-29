@@ -8,6 +8,7 @@ import { TranslationKey } from '../../i18n/types';
 
 const SORT_OPTIONS: { key: SortOption; labelKey: TranslationKey }[] = [
     { key: 'date_desc', labelKey: 'sort.date_desc' },
+    { key: 'date_asc', labelKey: 'sort.date_asc' },
     { key: 'most_played', labelKey: 'sort.most_played' },
     { key: 'title_asc', labelKey: 'sort.title_asc' },
     { key: 'title_desc', labelKey: 'sort.title_desc' },

@@ -266,6 +266,7 @@ export async function getVisibleTracks(sortBy: SortOption = 'date_desc'): Promis
   const db = await getDatabase();
   const orderMap: Record<SortOption, string> = {
     date_desc: 'creation_time DESC',
+    date_asc: 'creation_time ASC',
     most_played: 'play_count DESC, title COLLATE NOCASE ASC',
     title_asc: 'title COLLATE NOCASE ASC',
     title_desc: 'title COLLATE NOCASE DESC',

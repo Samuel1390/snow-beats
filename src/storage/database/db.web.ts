@@ -88,6 +88,8 @@ function sortTracks(list: Track[], sortBy: SortOption): Track[] {
       return copy.sort((a, b) => a.duration - b.duration);
     case 'duration_desc':
       return copy.sort((a, b) => b.duration - a.duration);
+    case 'date_asc':
+      return copy.sort((a, b) => a.creationTime - b.creationTime);
     case 'date_desc':
     default:
       return copy.sort((a, b) => b.creationTime - a.creationTime);

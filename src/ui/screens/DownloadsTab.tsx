@@ -58,8 +58,6 @@ interface DownloadQueueItem {
     id: string;
     url: string;
     title: string;
-    artist?: string;
-    album?: string;
     thumbnail?: string | null;
     format: DownloadFormatOption;
     targetPath: string;
@@ -86,9 +84,9 @@ interface DownloadsTabProps {
     onDownloadCompleted: (info: CompletedDownloadInfo) => void;
 }
 
-const SUPPORTED_PLATFORMS = ['YouTube', 'Spotify', 'Instagram', 'TikTok', 'Facebook', 'X'] as const;
+const SUPPORTED_PLATFORMS = ['YouTube', 'YouTube Music', 'Shorts', 'Playlists'] as const;
 
-// Desenvuelve redirecciones de Google Search (google.com/url?...&url=...) antes de detectar la plataforma
+// Desenvuelve redirecciones de Google Search (google.com/url?...&url=...) antes de detectar YouTube
 function unwrapUrlForDetection(raw: string): string {
     const trimmed = raw.trim();
     if (!trimmed) return '';
@@ -107,31 +105,16 @@ function unwrapUrlForDetection(raw: string): string {
     return trimmed;
 }
 
-function detectPlatformFromUrl(raw: string): string | null {
+function detectPlatformFromUrl(raw: string): (typeof SUPPORTED_PLATFORMS)[number] | null {
     const normalized = unwrapUrlForDetection(raw).toLowerCase();
     if (!normalized) return null;
-    if (normalized.includes('youtube.com') || normalized.includes('youtu.be')) return 'YouTube';
-    if (
-        normalized.includes('open.spotify.com') ||
-        normalized.includes('spotify.com') ||
-        normalized.includes('spotify.link') ||
-        normalized.includes('spoti.fi')
-    ) {
-        return 'Spotify';
+    if (!normalized.includes('youtube.com') && !normalized.includes('youtu.be')) {
+        return null;
     }
-    if (normalized.includes('instagram.com') || normalized.includes('instagr.am')) return 'Instagram';
-    if (normalized.includes('tiktok.com')) return 'TikTok';
-    if (
-        normalized.includes('facebook.com') ||
-        normalized.includes('fb.watch') ||
-        normalized.includes('fb.com')
-    ) {
-        return 'Facebook';
-    }
-    if (normalized.includes('x.com') || normalized.includes('twitter.com') || normalized.includes('t.co')) {
-        return 'X';
-    }
-    return null;
+    if (normalized.includes('music.youtube.com')) return 'YouTube Music';
+    if (normalized.includes('/shorts/')) return 'Shorts';
+    if (normalized.includes('/playlist?')) return 'Playlists';
+    return 'YouTube';
 }
 
 function formatEta(seconds: number): string {
@@ -458,47 +441,16 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                 )
             );
 
-            const resolveLocalizedError = (code?: string, fallbackMsg?: string): string => {
-                if (code === 'LOGIN_WALL' || code === 'LOGIN_REQUIRED') {
-                    return t('downloads.errorLoginWall');
-                }
-                if (code === 'PRIVATE_CONTENT' || code === 'PRIVATE_OR_UNAVAILABLE') {
-                    return t('downloads.errorPrivateContent');
-                }
-                if (code === 'SPOTIFY_NOT_FOUND') {
-                    return t('downloads.errorSpotifyNotFound');
-                }
-                if (code === 'UNSUPPORTED_URL') {
-                    return t('downloads.errorUnsupported');
-                }
-                return fallbackMsg || t('downloads.errorUnexpected');
-            };
-
             try {
-                const audioFmtExt = nextItem.format.ext?.toLowerCase();
-                const normalizedAudioFmt: 'mp3' | 'm4a' | 'opus' | undefined =
-                    nextItem.format.mediaType === 'audio'
-                        ? audioFmtExt === 'm4a' || audioFmtExt === 'opus'
-                            ? audioFmtExt
-                            : 'mp3'
-                        : undefined;
-
                 const res = await downloadMedia({
                     taskId: nextItem.id,
                     url: nextItem.url,
                     formatId: nextItem.format.formatId,
                     mediaType: nextItem.format.mediaType,
                     audioQuality: nextItem.format.audioQuality,
-                    audioFormat: normalizedAudioFmt,
                     targetPath: nextItem.targetPath,
                     headers: nextItem.headers,
                     directStreamUrl: nextItem.directStreamUrl ?? undefined,
-                    metadata: {
-                        title: nextItem.title,
-                        artist: nextItem.artist,
-                        album: nextItem.album,
-                        artworkUrl: nextItem.thumbnail,
-                    },
                 });
 
                 setQueue((prev) =>
@@ -526,7 +478,8 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                             ...item,
                             status: 'error',
                             errorCode: res.errorCode || 'UNKNOWN',
-                            errorMessage: resolveLocalizedError(res.errorCode, res.errorMessage),
+                            errorMessage:
+                                res.errorMessage || t('downloads.errorUnexpected'),
                         };
                     })
                 );
@@ -589,18 +542,9 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
             try {
                 const info = await extractMediaInfo(trimmed);
                 if (!info.ok) {
-                    const mappedErr =
-                        info.errorCode === 'LOGIN_WALL' || info.errorCode === 'LOGIN_REQUIRED'
-                            ? t('downloads.errorLoginWall')
-                            : info.errorCode === 'PRIVATE_CONTENT' ||
-                                info.errorCode === 'PRIVATE_OR_UNAVAILABLE'
-                              ? t('downloads.errorPrivateContent')
-                              : info.errorCode === 'SPOTIFY_NOT_FOUND'
-                                ? t('downloads.errorSpotifyNotFound')
-                                : info.errorCode === 'UNSUPPORTED_URL'
-                                  ? t('downloads.errorUnsupported')
-                                  : info.errorMessage || t('downloads.errorExtractFallback');
-                    setSearchError(mappedErr);
+                    setSearchError(
+                        info.errorMessage || t('downloads.errorExtractFallback')
+                    );
                     return;
                 }
                 if (info.isAudioOnly) {
@@ -648,8 +592,6 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                 items: {
                     url: string;
                     title: string;
-                    artist?: string;
-                    album?: string;
                     thumbnail?: string | null;
                     headers?: Record<string, string>;
                     directStreamUrl?: string | null;
@@ -664,8 +606,6 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                     id: `dl_${baseTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
                     url: entry.url,
                     title: entry.title,
-                    artist: entry.artist,
-                    album: entry.album,
                     thumbnail: entry.thumbnail,
                     headers: entry.headers,
                     directStreamUrl: entry.directStreamUrl,
@@ -690,8 +630,6 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                             {
                                 url: mediaInfo.url!,
                                 title: mediaInfo.title || t('downloads.downloadedFileFallback'),
-                                artist: mediaInfo.uploader,
-                                album: mediaInfo.album,
                                 thumbnail: mediaInfo.thumbnail,
                                 headers: mediaInfo.previewHeaders,
                                 directStreamUrl: mediaInfo.directStreamUrl,
@@ -713,8 +651,6 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                         entries.map((e) => ({
                             url: e.url,
                             title: e.title,
-                            artist: e.artist,
-                            album: e.album,
                             thumbnail: e.thumbnail,
                         })),
                         format
@@ -957,9 +893,6 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                                         </Text>
                                         <Text style={[styles.previewUploader, { color: mutedColor }]} numberOfLines={1}>
                                             {mediaInfo.uploader} · {mediaInfo.platform}
-                                            {mediaInfo.extractionSource && mediaInfo.extractionSource !== 'yt-dlp'
-                                                ? ` · ${t('downloads.backupMode')}`
-                                                : ''}
                                         </Text>
                                     </View>
                                 </>
@@ -972,22 +905,11 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = React.memo(
                                             resizeMode="cover"
                                         />
                                     )}
-                                    {mediaInfo.platform === 'Spotify' && (
-                                        <View style={styles.playlistPill}>
-                                            <Music size={12} color="#FFFFFF" />
-                                            <Text style={styles.playlistPillText}>
-                                                {t('downloads.spotifyAudioOnlyBadge')}
-                                            </Text>
-                                        </View>
-                                    )}
                                     <Text style={[styles.previewTitle, { color: fgColor }]} numberOfLines={2}>
                                         {mediaInfo.title}
                                     </Text>
                                     <Text style={[styles.previewUploader, { color: mutedColor }]} numberOfLines={1}>
                                         {mediaInfo.uploader} · {mediaInfo.platform}
-                                        {mediaInfo.extractionSource && mediaInfo.extractionSource !== 'yt-dlp'
-                                            ? ` · ${t('downloads.backupMode')}`
-                                            : ''}
                                     </Text>
                                 </View>
                             )}

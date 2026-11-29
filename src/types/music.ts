@@ -1,6 +1,7 @@
 // Tipos principales para canciones, ordenamiento y pestañas
 export type SortOption =
     | 'date_desc'
+    | 'date_asc'
     | 'most_played'
     | 'title_asc'
     | 'title_desc'

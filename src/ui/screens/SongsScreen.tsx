@@ -31,7 +31,12 @@ import {
     scanMissingAudioTracks,
     upsertSingleDownloadedAudio,
 } from '../../storage/scanner/mediaScanner';
-import { AlphabetIndex } from '../components/AlphabetIndex';
+import {
+    FastScrollAnchor,
+    FastScrollMode,
+    FastScrollPill,
+    offsetToRailProgress,
+} from '../components/FastScrollPill';
 import { getVisibleTracks, softDeleteTracks, updateTrackMetadata } from '../../storage/database/db';
 import { SONG_CARD_HEIGHT, SongCard } from '../components/SongCard';
 import { useTheme } from '../../theme/ThemeContext';
@@ -48,7 +53,7 @@ import { SelectionActionBar } from '../components/SelectionActionBar';
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal';
 import { pickWebAudioFiles } from '../../storage/scanner/webAudioPicker';
 import { useI18n } from '../../i18n/LanguageContext';
-import { TranslationKey } from '../../i18n/types';
+import { LanguageCode, TranslationKey } from '../../i18n/types';
 
 const TABS: { key: MainTab; labelKey: TranslationKey }[] = [
     { key: 'downloads', labelKey: 'tabs.downloads' },
@@ -64,22 +69,128 @@ const TABS: { key: MainTab; labelKey: TranslationKey }[] = [
 const DEFAULT_TAB_INDEX = 1;
 const INDICATOR_BASE_WIDTH = 100;
 
-// Ordena la lista en memoria replicando el criterio activo de SQLite sin recargar toda la pantalla
-function sortTracksInMemory(list: Track[], sortBy: SortOption): Track[] {
+const MONTH_HEADER_HEIGHT = 34;
+
+// Alfabetos por idioma (escalable para añadir nuevos idiomas sin tocar la lógica)
+const ALPHABETS_BY_LANGUAGE: Record<LanguageCode, readonly string[]> = {
+    es: [
+        '#', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+        'M', 'N', 'Ñ', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+    ],
+    en: [
+        '#', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
+        'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+    ],
+};
+
+const FULL_MONTHS_BY_LANGUAGE: Record<LanguageCode, readonly string[]> = {
+    es: [
+        'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+        'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+    ],
+    en: [
+        'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December',
+    ],
+};
+
+const SHORT_MONTHS_BY_LANGUAGE: Record<LanguageCode, readonly string[]> = {
+    es: ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'],
+    en: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+};
+
+function getAlphabetForLanguage(language: LanguageCode): readonly string[] {
+    return ALPHABETS_BY_LANGUAGE[language] ?? ALPHABETS_BY_LANGUAGE.en;
+}
+
+function getAlphaBucket(raw: string, language: LanguageCode): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '#';
+    const firstNfc = trimmed.normalize('NFC')[0]?.toUpperCase() ?? '';
+    if (language === 'es' && firstNfc === 'Ñ') {
+        return 'Ñ';
+    }
+    const base = firstNfc.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (base >= 'A' && base <= 'Z') {
+        return base;
+    }
+    return '#';
+}
+
+function compareByAlphaLanguage(
+    a: string,
+    b: string,
+    language: LanguageCode,
+    localeTag: string,
+    descending: boolean
+): number {
+    const alphabet = getAlphabetForLanguage(language);
+    const rankA = alphabet.indexOf(getAlphaBucket(a, language));
+    const rankB = alphabet.indexOf(getAlphaBucket(b, language));
+    if (rankA !== rankB) {
+        return descending ? rankB - rankA : rankA - rankB;
+    }
+    const cmp = (a || '').localeCompare(b || '', localeTag, { sensitivity: 'base' });
+    return descending ? -cmp : cmp;
+}
+
+function normalizeTimestampMs(raw: number): number {
+    if (!raw || !Number.isFinite(raw) || raw <= 0) return 0;
+    return raw < 1e11 ? raw * 1000 : raw;
+}
+
+function getFastScrollMode(sortBy: SortOption): FastScrollMode {
+    if (sortBy === 'date_desc' || sortBy === 'date_asc') return 'time';
+    if (
+        sortBy === 'title_asc' ||
+        sortBy === 'title_desc' ||
+        sortBy === 'artist_asc' ||
+        sortBy === 'artist_desc'
+    ) {
+        return 'alpha';
+    }
+    return 'none';
+}
+
+// Ordena la lista en memoria replicando el criterio activo y respetando el alfabeto del idioma actual
+function sortTracksInMemory(
+    list: Track[],
+    sortBy: SortOption,
+    language: LanguageCode,
+    localeTag: string
+): Track[] {
     const copy = [...list];
     switch (sortBy) {
         case 'date_desc':
-            return copy.sort((a, b) => b.creationTime - a.creationTime);
+            return copy.sort((a, b) => normalizeTimestampMs(b.creationTime) - normalizeTimestampMs(a.creationTime));
+        case 'date_asc':
+            return copy.sort((a, b) => normalizeTimestampMs(a.creationTime) - normalizeTimestampMs(b.creationTime));
         case 'most_played':
-            return copy.sort((a, b) => b.playCount - a.playCount || a.title.localeCompare(b.title));
+            return copy.sort(
+                (a, b) =>
+                    b.playCount - a.playCount ||
+                    a.title.localeCompare(b.title, localeTag, { sensitivity: 'base' })
+            );
         case 'title_asc':
-            return copy.sort((a, b) => a.title.localeCompare(b.title));
+            return copy.sort((a, b) =>
+                compareByAlphaLanguage(a.title, b.title, language, localeTag, false)
+            );
         case 'title_desc':
-            return copy.sort((a, b) => b.title.localeCompare(a.title));
+            return copy.sort((a, b) =>
+                compareByAlphaLanguage(a.title, b.title, language, localeTag, true)
+            );
         case 'artist_asc':
-            return copy.sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
+            return copy.sort(
+                (a, b) =>
+                    compareByAlphaLanguage(a.artist, b.artist, language, localeTag, false) ||
+                    compareByAlphaLanguage(a.title, b.title, language, localeTag, false)
+            );
         case 'artist_desc':
-            return copy.sort((a, b) => b.artist.localeCompare(a.artist) || a.title.localeCompare(b.title));
+            return copy.sort(
+                (a, b) =>
+                    compareByAlphaLanguage(a.artist, b.artist, language, localeTag, true) ||
+                    compareByAlphaLanguage(a.title, b.title, language, localeTag, false)
+            );
         case 'duration_asc':
             return copy.sort((a, b) => a.duration - b.duration);
         case 'duration_desc':
@@ -89,6 +200,58 @@ function sortTracksInMemory(list: Track[], sortBy: SortOption): Track[] {
     }
 }
 
+type SongsListItem =
+    | {
+          type: 'header';
+          key: string;
+          label: string;
+          count: number;
+      }
+    | {
+          type: 'track';
+          key: string;
+          track: Track;
+      };
+
+// Pequeña pestaña separadora indicando el mes (visible solo al ordenar por tiempo)
+const MonthDividerRow: React.FC<{
+    label: string;
+    isLightText: boolean;
+    fgColor: string;
+    mutedColor: string;
+}> = React.memo(({ label, isLightText, fgColor, mutedColor }) => (
+    <View style={styles.monthDividerRow}>
+        <View
+            style={[
+                styles.monthTabBadge,
+                {
+                    backgroundColor: isLightText
+                        ? 'rgba(255, 255, 255, 0.12)'
+                        : 'rgba(17, 24, 39, 0.08)',
+                    borderColor: isLightText
+                        ? 'rgba(255, 255, 255, 0.22)'
+                        : 'rgba(17, 24, 39, 0.18)',
+                },
+            ]}
+        >
+            <Text style={[styles.monthTabText, { color: fgColor }]} numberOfLines={1}>
+                {label}
+            </Text>
+        </View>
+        <View
+            style={[
+                styles.monthDividerLine,
+                {
+                    backgroundColor: isLightText
+                        ? 'rgba(255, 255, 255, 0.14)'
+                        : 'rgba(17, 24, 39, 0.14)',
+                },
+            ]}
+        />
+    </View>
+));
+MonthDividerRow.displayName = 'MonthDividerRow';
+
 interface SongsListPaneProps {
     tracks: Track[];
     sortBy: SortOption;
@@ -97,7 +260,9 @@ interface SongsListPaneProps {
     isPlaying: boolean;
     refreshing: boolean;
     onRefresh: () => void;
+    fgColor: string;
     mutedColor: string;
+    isLightText: boolean;
     onToggleSelect: (id: string) => void;
     onClearSelect: () => void;
     onToggleSelectAll: () => void;
@@ -109,7 +274,7 @@ interface SongsListPaneProps {
     onWebFilesAdded: () => Promise<void>;
 }
 
-// Subcomponente memoizado para la lista de 1300+ canciones: evita re-renders al cambiar pestañas o abrir el reproductor
+// Subcomponente memoizado para la lista de 1300+ canciones con índice tipo libro y carga perezosa segura
 const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
     ({
         tracks,
@@ -119,7 +284,9 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
         isPlaying,
         refreshing,
         onRefresh,
+        fgColor,
         mutedColor,
+        isLightText,
         onToggleSelect,
         onClearSelect,
         onToggleSelectAll,
@@ -130,17 +297,211 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
         onDeleteSelected,
         onWebFilesAdded,
     }) => {
-        const { t } = useI18n();
-        const listRef = useRef<FlatList<Track>>(null);
+        const { t, language } = useI18n();
+        const listRef = useRef<FlatList<SongsListItem>>(null);
         const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
         const hasSelectionRef = useRef(selectedIds.length > 0);
         hasSelectionRef.current = selectedIds.length > 0;
+
+        const fastScrollMode = getFastScrollMode(sortBy);
+        const [viewportHeight, setViewportHeight] = useState<number>(0);
+        const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
+        const isScrubbingRef = useRef<boolean>(false);
+        const scrollProgressAnim = useRef(new Animated.Value(0)).current;
+
         const extraData = useMemo(
-            () => ({ selectedSet, currentTrackId, isPlaying }),
-            [selectedSet, currentTrackId, isPlaying]
+            () => ({ selectedSet, currentTrackId, isPlaying, isLightText }),
+            [selectedSet, currentTrackId, isPlaying, isLightText]
         );
 
-        // Callbacks estables para que React.memo en SongCard evite re-renderizar filas intactas
+        // Construye filas (separadores de mes + pistas), offsets exactos en píxeles y anclas del índice rápido
+        const { listItems, itemOffsets, totalContentHeight, anchors } = useMemo(() => {
+            const items: SongsListItem[] = [];
+            const offsets: number[] = [];
+            let cursor = 0;
+
+            if (fastScrollMode === 'time') {
+                const fullMonths = FULL_MONTHS_BY_LANGUAGE[language] ?? FULL_MONTHS_BY_LANGUAGE.en;
+                const shortMonths = SHORT_MONTHS_BY_LANGUAGE[language] ?? SHORT_MONTHS_BY_LANGUAGE.en;
+                const unknownDateLabel = t('songs.unknownDate');
+
+                interface MonthGroupMeta {
+                    key: string;
+                    railLabel: string;
+                    calloutTitle: string;
+                    startOffset: number;
+                    endOffset: number;
+                    count: number;
+                    headerItemIndex: number;
+                }
+
+                const groups: MonthGroupMeta[] = [];
+                let currentGroupKey: string | null = null;
+                let activeGroup: MonthGroupMeta | null = null;
+
+                for (let i = 0; i < tracks.length; i++) {
+                    const track = tracks[i];
+                    const ms = normalizeTimestampMs(track.creationTime);
+                    let monthKey: string;
+                    let fullLabel: string;
+                    let railLabel: string;
+
+                    if (ms > 0) {
+                        const date = new Date(ms);
+                        const y = date.getFullYear();
+                        const m = date.getMonth();
+                        monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+                        fullLabel = `${fullMonths[m]} ${y}`;
+                        railLabel = shortMonths[m];
+                    } else {
+                        monthKey = 'unknown';
+                        fullLabel = unknownDateLabel;
+                        railLabel = '—';
+                    }
+
+                    if (monthKey !== currentGroupKey) {
+                        if (activeGroup) {
+                            activeGroup.endOffset = cursor;
+                        }
+                        currentGroupKey = monthKey;
+                        const headerItemIndex = items.length;
+                        items.push({
+                            type: 'header',
+                            key: `month_hdr_${monthKey}`,
+                            label: fullLabel,
+                            count: 0,
+                        });
+                        offsets.push(cursor);
+                        activeGroup = {
+                            key: monthKey,
+                            railLabel,
+                            calloutTitle: fullLabel,
+                            startOffset: cursor,
+                            endOffset: cursor + MONTH_HEADER_HEIGHT,
+                            count: 0,
+                            headerItemIndex,
+                        };
+                        groups.push(activeGroup);
+                        cursor += MONTH_HEADER_HEIGHT;
+                    }
+
+                    items.push({ type: 'track', key: track.id, track });
+                    offsets.push(cursor);
+                    cursor += SONG_CARD_HEIGHT;
+
+                    if (activeGroup) {
+                        activeGroup.count += 1;
+                        activeGroup.endOffset = cursor;
+                    }
+                }
+
+                const builtAnchors: FastScrollAnchor[] = groups.map((g) => {
+                    const unit = g.count === 1 ? t('common.songSingular') : t('common.songPlural');
+                    const hdrItem = items[g.headerItemIndex];
+                    if (hdrItem && hdrItem.type === 'header') {
+                        hdrItem.count = g.count;
+                    }
+                    return {
+                        key: g.key,
+                        railLabel: g.railLabel,
+                        calloutTitle: g.calloutTitle,
+                        calloutSubtitle: `${g.count} ${unit}`,
+                        startOffset: g.startOffset,
+                        endOffset: g.endOffset,
+                        hasItems: true,
+                        fallbackOffset: g.startOffset,
+                    };
+                });
+
+                return {
+                    listItems: items,
+                    itemOffsets: offsets,
+                    totalContentHeight: cursor,
+                    anchors: builtAnchors,
+                };
+            }
+
+            // Modos alfabético y otros: solo filas de canciones (sin separadores de mes)
+            for (let i = 0; i < tracks.length; i++) {
+                items.push({ type: 'track', key: tracks[i].id, track: tracks[i] });
+                offsets.push(cursor);
+                cursor += SONG_CARD_HEIGHT;
+            }
+
+            if (fastScrollMode === 'alpha') {
+                const isDesc = sortBy === 'title_desc' || sortBy === 'artist_desc';
+                const useArtist = sortBy === 'artist_asc' || sortBy === 'artist_desc';
+                const baseAlphabet = getAlphabetForLanguage(language);
+                const orderedAlphabet = isDesc ? [...baseAlphabet].reverse() : [...baseAlphabet];
+
+                const bucketRange = new Map<string, { start: number; end: number }>();
+                for (let i = 0; i < tracks.length; i++) {
+                    const field = useArtist ? tracks[i].artist : tracks[i].title;
+                    const bucket = getAlphaBucket(field, language);
+                    const startPx = offsets[i];
+                    const endPx = startPx + SONG_CARD_HEIGHT;
+                    const existing = bucketRange.get(bucket);
+                    if (!existing) {
+                        bucketRange.set(bucket, { start: startPx, end: endPx });
+                    } else {
+                        existing.end = endPx;
+                    }
+                }
+
+                // Asigna fallbackOffset al vecino más cercano para letras sin canciones
+                let lastKnownOffset = 0;
+                const builtAnchors: FastScrollAnchor[] = orderedAlphabet.map((letter) => {
+                    const range = bucketRange.get(letter);
+                    if (range) {
+                        lastKnownOffset = range.start;
+                        return {
+                            key: `alpha_${letter}`,
+                            railLabel: letter,
+                            calloutTitle: letter,
+                            startOffset: range.start,
+                            endOffset: range.end,
+                            hasItems: true,
+                            fallbackOffset: range.start,
+                        };
+                    }
+                    return {
+                        key: `alpha_${letter}`,
+                        railLabel: letter,
+                        calloutTitle: letter,
+                        startOffset: lastKnownOffset,
+                        endOffset: lastKnownOffset,
+                        hasItems: false,
+                        fallbackOffset: lastKnownOffset,
+                    };
+                });
+
+                return {
+                    listItems: items,
+                    itemOffsets: offsets,
+                    totalContentHeight: cursor,
+                    anchors: builtAnchors,
+                };
+            }
+
+            return {
+                listItems: items,
+                itemOffsets: offsets,
+                totalContentHeight: cursor,
+                anchors: [] as FastScrollAnchor[],
+            };
+        }, [tracks, fastScrollMode, sortBy, language, t]);
+
+        // Reinicia la posición visual de la píldora al cambiar de criterio de ordenamiento
+        useEffect(() => {
+            scrollProgressAnim.setValue(0);
+            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        }, [sortBy, scrollProgressAnim]);
+
+        const anchorsRef = useRef<FastScrollAnchor[]>(anchors);
+        anchorsRef.current = anchors;
+        const maxScrollOffsetRef = useRef<number>(0);
+        maxScrollOffsetRef.current = Math.max(0, totalContentHeight - viewportHeight);
+
         const handlePress = useCallback(
             (selected: Track) => {
                 if (hasSelectionRef.current) {
@@ -160,12 +521,22 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
         );
 
         const renderItem = useCallback(
-            ({ item }: { item: Track }) => {
-                const isCurrent = currentTrackId === item.id;
+            ({ item }: { item: SongsListItem }) => {
+                if (item.type === 'header') {
+                    return (
+                        <MonthDividerRow
+                            label={item.label}
+                            isLightText={isLightText}
+                            fgColor={fgColor}
+                            mutedColor={mutedColor}
+                        />
+                    );
+                }
+                const isCurrent = currentTrackId === item.track.id;
                 return (
                     <SongCard
-                        track={item}
-                        selected={selectedSet.has(item.id)}
+                        track={item.track}
+                        selected={selectedSet.has(item.track.id)}
                         isCurrentTrack={isCurrent}
                         isPlaying={isCurrent && isPlaying}
                         onPress={handlePress}
@@ -174,28 +545,41 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
                     />
                 );
             },
-            [selectedSet, currentTrackId, isPlaying, handlePress, handleSelectCard]
+            [selectedSet, currentTrackId, isPlaying, isLightText, fgColor, mutedColor, handlePress, handleSelectCard]
         );
 
         const getItemLayout = useCallback(
-            (_: ArrayLike<Track> | null | undefined, index: number) => ({
-                length: SONG_CARD_HEIGHT,
-                offset: SONG_CARD_HEIGHT * index,
-                index,
-            }),
-            []
+            (_: ArrayLike<SongsListItem> | null | undefined, index: number) => {
+                const item = listItems[index];
+                const length = item?.type === 'header' ? MONTH_HEADER_HEIGHT : SONG_CARD_HEIGHT;
+                const offset = itemOffsets[index] ?? index * SONG_CARD_HEIGHT;
+                return { length, offset, index };
+            },
+            [listItems, itemOffsets]
         );
 
-        const handleSelectLetter = useCallback(
-            (letter: string) => {
-                const idx = tracks.findIndex((t) =>
-                    (sortBy.startsWith('artist') ? t.artist : t.title)
-                        .toUpperCase()
-                        .startsWith(letter)
+        // Salta al desplazamiento exacto incluso si las canciones de esa zona aún no fueron renderizadas por lazy loading
+        const handleScrubToOffset = useCallback((offset: number) => {
+            listRef.current?.scrollToOffset({ offset, animated: false });
+        }, []);
+
+        const handleScrubStateChange = useCallback((scrubbing: boolean) => {
+            isScrubbingRef.current = scrubbing;
+            setIsScrubbing(scrubbing);
+        }, []);
+
+        const handleListScroll = useCallback(
+            (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+                if (fastScrollMode === 'none' || isScrubbingRef.current) return;
+                const y = e.nativeEvent.contentOffset.y;
+                const progress = offsetToRailProgress(
+                    y,
+                    anchorsRef.current,
+                    maxScrollOffsetRef.current
                 );
-                if (idx >= 0) listRef.current?.scrollToIndex({ index: idx, animated: true });
+                scrollProgressAnim.setValue(progress);
             },
-            [tracks, sortBy]
+            [fastScrollMode, scrollProgressAnim]
         );
 
         return (
@@ -211,51 +595,82 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
                     onDelete={onDeleteSelected}
                 />
 
-                <FlatList
-                    ref={listRef}
-                    data={tracks}
-                    keyExtractor={(item) => item.id}
-                    extraData={extraData}
-                    getItemLayout={getItemLayout}
-                    initialNumToRender={16}
-                    maxToRenderPerBatch={12}
-                    windowSize={7}
-                    contentContainerStyle={tracks.length === 0 ? { flexGrow: 1 } : undefined}
-                    refreshControl={
-                        <RefreshControl
-                            refreshing={refreshing}
-                            onRefresh={onRefresh}
-                            colors={['#38BDF8', '#1E3A8A']}
-                            tintColor="#38BDF8"
-                            progressBackgroundColor="#111827"
+                <View
+                    style={{ flex: 1 }}
+                    onLayout={(e) => {
+                        const h = e.nativeEvent.layout.height;
+                        if (h > 0 && Math.abs(h - viewportHeight) > 1) {
+                            setViewportHeight(h);
+                        }
+                    }}
+                >
+                    <FlatList
+                        ref={listRef}
+                        data={listItems}
+                        keyExtractor={(item) => item.key}
+                        extraData={extraData}
+                        getItemLayout={getItemLayout}
+                        scrollEnabled={!isScrubbing}
+                        showsVerticalScrollIndicator={fastScrollMode === 'none'}
+                        scrollEventThrottle={16}
+                        onScroll={handleListScroll}
+                        initialNumToRender={16}
+                        maxToRenderPerBatch={12}
+                        updateCellsBatchingPeriod={30}
+                        windowSize={7}
+                        contentContainerStyle={[
+                            tracks.length === 0 ? { flexGrow: 1 } : undefined,
+                            fastScrollMode !== 'none' && tracks.length > 0
+                                ? { paddingRight: 32 }
+                                : undefined,
+                        ]}
+                        refreshControl={
+                            <RefreshControl
+                                refreshing={refreshing}
+                                onRefresh={onRefresh}
+                                colors={['#38BDF8', '#1E3A8A']}
+                                tintColor="#38BDF8"
+                                progressBackgroundColor="#111827"
+                            />
+                        }
+                        renderItem={renderItem}
+                        ListEmptyComponent={
+                            <View style={styles.centered}>
+                                <Text style={[styles.statusText, { color: mutedColor }]}>
+                                    {Platform.OS === 'web'
+                                        ? t('songs.emptyWeb')
+                                        : t('songs.emptyDevice')}
+                                </Text>
+                                {Platform.OS === 'web' && (
+                                    <TouchableOpacity
+                                        style={styles.retryButton}
+                                        onPress={async () => {
+                                            const added = await pickWebAudioFiles();
+                                            if (added > 0) await onWebFilesAdded();
+                                        }}
+                                    >
+                                        <Text style={styles.retryText}>{t('songs.loadLocalWeb')}</Text>
+                                    </TouchableOpacity>
+                                )}
+                            </View>
+                        }
+                    />
+
+                    {fastScrollMode !== 'none' && tracks.length > 0 && (
+                        <FastScrollPill
+                            mode={fastScrollMode}
+                            anchors={anchors}
+                            totalContentHeight={totalContentHeight}
+                            viewportHeight={viewportHeight}
+                            scrollProgressAnim={scrollProgressAnim}
+                            onScrubToOffset={handleScrubToOffset}
+                            onScrubStateChange={handleScrubStateChange}
+                            isLightText={isLightText}
+                            fgColor={fgColor}
+                            mutedColor={mutedColor}
                         />
-                    }
-                    renderItem={renderItem}
-                    ListEmptyComponent={
-                        <View style={styles.centered}>
-                            <Text style={[styles.statusText, { color: mutedColor }]}>
-                                {Platform.OS === 'web'
-                                    ? t('songs.emptyWeb')
-                                    : t('songs.emptyDevice')}
-                            </Text>
-                            {Platform.OS === 'web' && (
-                                <TouchableOpacity
-                                    style={styles.retryButton}
-                                    onPress={async () => {
-                                        const added = await pickWebAudioFiles();
-                                        if (added > 0) await onWebFilesAdded();
-                                    }}
-                                >
-                                    <Text style={styles.retryText}>{t('songs.loadLocalWeb')}</Text>
-                                </TouchableOpacity>
-                            )}
-                        </View>
-                    }
-                />
-                <AlphabetIndex
-                    visible={['title_asc', 'title_desc', 'artist_asc', 'artist_desc'].includes(sortBy)}
-                    onSelectLetter={handleSelectLetter}
-                />
+                    )}
+                </View>
             </View>
         );
     }
@@ -275,8 +690,8 @@ export const SongsScreen: React.FC = () => {
     const [libraryVersion, setLibraryVersion] = useState<number>(0);
     const [videoRefreshSignal, setVideoRefreshSignal] = useState<number>(0);
 
-    const { fgColor, mutedColor } = useTheme();
-    const { t } = useI18n();
+    const { fgColor, mutedColor, isLightText } = useTheme();
+    const { t, language, localeTag } = useI18n();
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [scanStatus, setScanStatus] = useState<string>(t('songs.checkingPermissions'));
     const [searchOpen, setSearchOpen] = useState(false);
@@ -290,8 +705,14 @@ export const SongsScreen: React.FC = () => {
     const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
     const refreshingRef = useRef<boolean>(false);
 
-    const tracksRef = useRef<Track[]>(tracks);
-    tracksRef.current = tracks;
+    // Aplica el ordenamiento coherente con el idioma actual (incluye Ñ en español y meses exactos)
+    const sortedTracks = useMemo(
+        () => sortTracksInMemory(tracks, sortBy, language, localeTag),
+        [tracks, sortBy, language, localeTag]
+    );
+
+    const tracksRef = useRef<Track[]>(sortedTracks);
+    tracksRef.current = sortedTracks;
     const selectedIdsRef = useRef<string[]>(selectedIds);
     selectedIdsRef.current = selectedIds;
 
@@ -410,7 +831,10 @@ export const SongsScreen: React.FC = () => {
         [enrichMetadataInBackground, t]
     );
 
+    const initialLoadedRef = useRef<boolean>(false);
     useEffect(() => {
+        if (initialLoadedRef.current) return;
+        initialLoadedRef.current = true;
         loadLibrary(sortBy);
     }, [loadLibrary, sortBy]);
 
@@ -467,12 +891,12 @@ export const SongsScreen: React.FC = () => {
                     ) {
                         return prev;
                     }
-                    return sortTracksInMemory([finalTrack, ...prev], sortBy);
+                    return sortTracksInMemory([finalTrack, ...prev], sortBy, language, localeTag);
                 });
                 setLibraryVersion((v) => v + 1);
             } catch { }
         },
-        [sortBy]
+        [sortBy, language, localeTag]
     );
 
     // Pull-to-refresh incremental rápido: conserva las canciones actuales y agrega solo las faltantes del dispositivo
@@ -500,7 +924,7 @@ export const SongsScreen: React.FC = () => {
                         (t) => !prevIds.has(t.id) && !prevUris.has(t.uri)
                     );
                     if (uniqueNew.length === 0) return prev;
-                    return sortTracksInMemory([...uniqueNew, ...prev], sortBy);
+                    return sortTracksInMemory([...uniqueNew, ...prev], sortBy, language, localeTag);
                 });
                 setLibraryVersion((v) => v + 1);
                 // Enriquece metadatos únicamente de las canciones recién agregadas
@@ -513,7 +937,7 @@ export const SongsScreen: React.FC = () => {
             refreshingRef.current = false;
             setRefreshingLibrary(false);
         }
-    }, [sortBy, enrichMetadataInBackground]);
+    }, [sortBy, language, localeTag, enrichMetadataInBackground]);
 
     // Mantiene centrada la pestaña activa en la barra horizontal superior
     const syncTabBarScroll = useCallback(
@@ -818,14 +1242,16 @@ export const SongsScreen: React.FC = () => {
                     {/* Página 1 (por defecto): Canciones */}
                     <View style={{ width: screenWidth, flex: 1 }}>
                         <SongsListPane
-                            tracks={tracks}
+                            tracks={sortedTracks}
                             sortBy={sortBy}
                             selectedIds={selectedIds}
                             currentTrackId={currentTrack?.id ?? null}
                             isPlaying={isPlaying}
                             refreshing={refreshingLibrary}
                             onRefresh={handleIncrementalAudioRefresh}
+                            fgColor={fgColor}
                             mutedColor={mutedColor}
+                            isLightText={isLightText}
                             onToggleSelect={toggleSelect}
                             onClearSelect={clearSelection}
                             onToggleSelectAll={toggleSelectAll}
@@ -1020,5 +1446,28 @@ const styles = StyleSheet.create({
     retryText: {
         color: '#000000',
         fontWeight: '700',
+    },
+    monthDividerRow: {
+        height: MONTH_HEADER_HEIGHT,
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingLeft: 14,
+        paddingRight: 10,
+        gap: 10,
+    },
+    monthTabBadge: {
+        paddingHorizontal: 10,
+        paddingVertical: 3,
+        borderRadius: 999,
+        borderWidth: 1,
+    },
+    monthTabText: {
+        fontSize: 11.5,
+        fontWeight: '700',
+        letterSpacing: 0.2,
+    },
+    monthDividerLine: {
+        flex: 1,
+        height: 1,
     },
 });
