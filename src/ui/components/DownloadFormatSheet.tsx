@@ -34,8 +34,7 @@ export const DownloadFormatSheet: React.FC<DownloadFormatSheetProps> = React.mem
     ({ visible, mediaInfo, onClose, onConfirm }) => {
         const insets = useSafeAreaInsets();
         const { t } = useI18n();
-        const isSpotify = mediaInfo?.platform === 'Spotify';
-        const isAudioOnly = isSpotify || Boolean(mediaInfo?.isAudioOnly);
+        const isAudioOnly = Boolean(mediaInfo?.isAudioOnly);
         const audioFormats = useMemo(() => mediaInfo?.audioFormats ?? [], [mediaInfo?.audioFormats]);
         const videoFormats = useMemo(
             () => (isAudioOnly ? [] : (mediaInfo?.videoFormats ?? [])),
@@ -136,15 +135,6 @@ export const DownloadFormatSheet: React.FC<DownloadFormatSheetProps> = React.mem
                                 </Text>
                             </View>
                         </View>
-
-                        {isSpotify && (
-                            <View style={styles.spotifyNoticeBox}>
-                                <Music size={14} color="#60A5FA" />
-                                <Text style={styles.spotifyNoticeText}>
-                                    {t('downloads.spotifyAudioOnlyHint')}
-                                </Text>
-                            </View>
-                        )}
 
                         <ScrollView
                             style={styles.listScroll}
@@ -257,24 +247,6 @@ const styles = StyleSheet.create({
     mediaDomain: {
         color: '#A1A1AA',
         fontSize: 12.5,
-    },
-    spotifyNoticeBox: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        backgroundColor: 'rgba(30,58,138,0.28)',
-        borderWidth: 1,
-        borderColor: 'rgba(59,130,246,0.32)',
-        borderRadius: 10,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        marginBottom: 12,
-    },
-    spotifyNoticeText: {
-        flex: 1,
-        color: '#BFDBFE',
-        fontSize: 12,
-        lineHeight: 16,
     },
     listScroll: {
         maxHeight: 360,

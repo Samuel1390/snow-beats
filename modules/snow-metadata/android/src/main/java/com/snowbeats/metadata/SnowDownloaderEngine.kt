@@ -919,9 +919,14 @@ object SnowDownloaderEngine {
     formatId: String,
     mediaType: String,
     audioQuality: String?,
+    audioFormat: String? = null,
     targetDisplayPath: String,
     headers: Map<String, String>? = null,
     directStreamUrl: String? = null,
+    metadataTitle: String? = null,
+    metadataArtist: String? = null,
+    metadataAlbum: String? = null,
+    metadataArtworkUrl: String? = null,
     onProgress: (Float, Long, String) -> Unit
   ): Map<String, Any?> {
     val url = normalizeYouTubeUrl(rawUrl)
@@ -974,6 +979,10 @@ object SnowDownloaderEngine {
             formatId = formatId,
             mediaType = mediaType,
             audioQuality = audioQuality,
+            audioFormat = audioFormat,
+            metadataTitle = metadataTitle,
+            metadataArtist = metadataArtist,
+            metadataAlbum = metadataAlbum,
             strategy = strategy,
             onProgress = onProgress
           )
@@ -1044,6 +1053,30 @@ object SnowDownloaderEngine {
     }
   }
 
+  private fun sanitizeMetadataArg(value: String): String {
+    return value
+      .replace("\r", " ")
+      .replace("\n", " ")
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+      .trim()
+  }
+
+  private fun sanitizeOutputBaseName(value: String): String {
+    return value
+      .replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_")
+      .trim()
+      .take(100)
+  }
+
+  private fun resolveSupportedAudioFormat(raw: String?): String {
+    val clean = raw?.trim()?.lowercase(Locale.US) ?: return "mp3"
+    return when (clean) {
+      "mp3", "m4a", "opus", "flac", "wav", "ogg" -> clean
+      else -> "mp3"
+    }
+  }
+
   private fun runYtDlpDownloadRequest(
     targetUrl: String,
     tempDir: File,
@@ -1051,9 +1084,20 @@ object SnowDownloaderEngine {
     formatId: String,
     mediaType: String,
     audioQuality: String?,
+    audioFormat: String?,
+    metadataTitle: String?,
+    metadataArtist: String?,
+    metadataAlbum: String?,
     strategy: YouTubeClientStrategy,
     onProgress: (Float, Long, String) -> Unit
   ) {
+    val customBaseName = metadataTitle?.let { sanitizeOutputBaseName(it) }?.takeIf { it.isNotBlank() }
+    val outputTemplate = if (customBaseName != null) {
+      File(tempDir, "$customBaseName.%(ext)s").absolutePath
+    } else {
+      File(tempDir, "%(title).110B.%(ext)s").absolutePath
+    }
+
     val request = YoutubeDLRequest(targetUrl).apply {
       addOption("--no-playlist")
       addOption("--no-warnings")
@@ -1065,15 +1109,32 @@ object SnowDownloaderEngine {
       addOption("--newline")
       addOption("--restrict-filenames")
       applyStrategyToRequest(this, strategy)
-      addOption("-o", File(tempDir, "%(title).110B.%(ext)s").absolutePath)
+      addOption("-o", outputTemplate)
 
       if (mediaType == "audio") {
+        val targetAudioFmt = resolveSupportedAudioFormat(audioFormat)
         addOption("-f", formatId.ifBlank { "bestaudio[ext=m4a]/bestaudio/best" })
         addOption("-x")
-        addOption("--audio-format", "mp3")
+        addOption("--audio-format", targetAudioFmt)
         addOption("--audio-quality", audioQuality ?: "128K")
-        addOption("--embed-thumbnail")
+        if (targetAudioFmt != "wav") {
+          addOption("--embed-thumbnail")
+        }
         addOption("--add-metadata")
+
+        val metaArgs = mutableListOf<String>()
+        if (!metadataTitle.isNullOrBlank()) {
+          metaArgs.add("-metadata \"title=${sanitizeMetadataArg(metadataTitle)}\"")
+        }
+        if (!metadataArtist.isNullOrBlank()) {
+          metaArgs.add("-metadata \"artist=${sanitizeMetadataArg(metadataArtist)}\"")
+        }
+        if (!metadataAlbum.isNullOrBlank()) {
+          metaArgs.add("-metadata \"album=${sanitizeMetadataArg(metadataAlbum)}\"")
+        }
+        if (metaArgs.isNotEmpty()) {
+          addOption("--postprocessor-args", "Metadata:${metaArgs.joinToString(" ")}")
+        }
       } else {
         addOption("-f", formatId.ifBlank { "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" })
         addOption("--merge-output-format", "mp4")
