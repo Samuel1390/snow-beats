@@ -40,12 +40,20 @@ function filterTracksInstant(list: Track[], rawQuery: string): Track[] {
             byArtist.push(track);
         }
     }
-    byTitle.sort((a, b) => a.title.localeCompare(b.title));
-    byArtist.sort((a, b) => a.title.localeCompare(b.title));
+    byTitle.sort((a, b) => {
+        const ka = a.title.toLowerCase();
+        const kb = b.title.toLowerCase();
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    byArtist.sort((a, b) => {
+        const ka = a.title.toLowerCase();
+        const kb = b.title.toLowerCase();
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
     return [...byTitle, ...byArtist];
 }
 
-export const SearchModal: React.FC<SearchModalProps> = ({
+export const SearchModal: React.FC<SearchModalProps> = React.memo(({
     visible,
     tracks,
     onClose,
@@ -59,12 +67,13 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     const [cachedTracks, setCachedTracks] = useState<Track[]>(tracks ?? []);
     const requestIdRef = useRef(0);
 
-    // Mantiene la caché sincronizada con la lista principal
+    // Mantiene la caché sincronizada solo mientras el modal está abierto
     useEffect(() => {
+        if (!visible) return;
         if (tracks) {
             setCachedTracks(tracks);
         }
-    }, [tracks]);
+    }, [visible, tracks]);
 
     useEffect(() => {
         if (!visible) return;
@@ -106,6 +115,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         await addSearchHistory(query);
         setHistory(await getSearchHistory());
     };
+
+    if (!visible) return null;
 
     return (
         <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
@@ -180,7 +191,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
             </View>
         </Modal>
     );
-};
+});
 
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#0A0A0A', paddingTop: 42 },

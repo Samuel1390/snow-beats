@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
     Animated,
     Easing,
@@ -130,34 +130,51 @@ export const SongCard: React.FC<SongCardProps> = React.memo(
         const isDarkMode = resolveIsDarkMode(theme.mode, systemScheme);
         const selectAnim = useRef(new Animated.Value(selected ? 1 : 0)).current;
         const pressScale = useRef(new Animated.Value(1)).current;
+        const prevSelectedRef = useRef<boolean>(selected);
+        const [showCheckOverlay, setShowCheckOverlay] = useState<boolean>(selected);
 
         // Azul cielo en modo oscuro y azul marino en modo claro para distinguir la pista activa
         const activeTitleColor = isDarkMode ? '#38BDF8' : '#1E3A8A';
 
-        // Fade-in suave al azul al seleccionar y fade-out al deseleccionar
+        // Anima únicamente cuando cambia realmente el estado de selección (cero animaciones JS al montar filas en FlatList)
         useEffect(() => {
+            if (prevSelectedRef.current === selected) return;
+            prevSelectedRef.current = selected;
+            if (selected) {
+                setShowCheckOverlay(true);
+            }
             Animated.timing(selectAnim, {
                 toValue: selected ? 1 : 0,
-                duration: selected ? 200 : 180,
+                duration: selected ? 190 : 170,
                 easing: Easing.out(Easing.cubic),
                 useNativeDriver: false,
-            }).start();
+            }).start(({ finished }) => {
+                if (finished && !prevSelectedRef.current) {
+                    setShowCheckOverlay(false);
+                }
+            });
         }, [selected, selectAnim]);
 
-        const bgColor = selectAnim.interpolate({
-            inputRange: [0, 1],
-            outputRange: ['rgba(56, 189, 248, 0)', 'rgba(56, 189, 248, 0.20)'],
-        });
+        const bgColor = showCheckOverlay
+            ? selectAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: ['rgba(56, 189, 248, 0)', 'rgba(56, 189, 248, 0.20)'],
+              })
+            : 'transparent';
 
-        const borderColor = selectAnim.interpolate({
-            inputRange: [0, 1],
-            outputRange: ['rgba(56, 189, 248, 0)', '#38BDF8'],
-        });
+        const borderColor = showCheckOverlay
+            ? selectAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: ['rgba(56, 189, 248, 0)', '#38BDF8'],
+              })
+            : 'transparent';
 
-        const checkScale = selectAnim.interpolate({
-            inputRange: [0, 1],
-            outputRange: [0.55, 1],
-        });
+        const checkScale = showCheckOverlay
+            ? selectAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.55, 1],
+              })
+            : 1;
 
         const handlePressIn = () => {
             Animated.timing(pressScale, {
@@ -179,7 +196,7 @@ export const SongCard: React.FC<SongCardProps> = React.memo(
         const artworkContent = (
             <Animated.View style={[styles.artworkBox, { borderColor, borderWidth: selected ? 2 : 0 }]}>
                 {track.artworkUri ? (
-                    <Image source={{ uri: track.artworkUri }} style={styles.artwork} />
+                    <Image source={{ uri: track.artworkUri }} style={styles.artwork} fadeDuration={0} />
                 ) : (
                     <Music size={22} color="#9CA3AF" />
                 )}
@@ -191,17 +208,19 @@ export const SongCard: React.FC<SongCardProps> = React.memo(
                     </View>
                 )}
 
-                <Animated.View
-                    pointerEvents="none"
-                    style={[
-                        styles.checkOverlay,
-                        { opacity: selectAnim },
-                    ]}
-                >
-                    <Animated.View style={{ transform: [{ scale: checkScale }] }}>
-                        <Check size={20} color="#FFFFFF" strokeWidth={3} />
+                {showCheckOverlay && (
+                    <Animated.View
+                        pointerEvents="none"
+                        style={[
+                            styles.checkOverlay,
+                            { opacity: selectAnim },
+                        ]}
+                    >
+                        <Animated.View style={{ transform: [{ scale: checkScale }] }}>
+                            <Check size={20} color="#FFFFFF" strokeWidth={3} />
+                        </Animated.View>
                     </Animated.View>
-                </Animated.View>
+                )}
             </Animated.View>
         );
 

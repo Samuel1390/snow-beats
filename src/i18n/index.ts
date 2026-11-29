@@ -6,6 +6,7 @@ export {
     getLanguageMeta,
     translate,
     getLanguageAlphabet,
+    buildFastSortKey,
     getTrackIndexLetter,
     normalizeTrackTimestampMs,
     getTrackMonthBucket,

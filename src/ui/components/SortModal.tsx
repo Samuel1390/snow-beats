@@ -25,7 +25,7 @@ interface SortModalProps {
     onClose: () => void;
 }
 
-export const SortModal: React.FC<SortModalProps> = ({
+export const SortModal: React.FC<SortModalProps> = React.memo(({
     visible,
     currentSort,
     onSelect,
@@ -40,8 +40,10 @@ export const SortModal: React.FC<SortModalProps> = ({
                     key={opt.key}
                     style={styles.row}
                     onPress={() => {
-                        onSelect(opt.key);
                         onClose();
+                        if (opt.key !== currentSort) {
+                            requestAnimationFrame(() => onSelect(opt.key));
+                        }
                     }}
                 >
                     <Text style={[styles.label, currentSort === opt.key && styles.labelActive]}>
@@ -52,7 +54,7 @@ export const SortModal: React.FC<SortModalProps> = ({
             ))}
         </AnimatedBottomSheet>
     );
-};
+});
 
 const styles = StyleSheet.create({
     title: { color: '#FFFFFF', fontSize: 17, fontWeight: '700', marginBottom: 10 },

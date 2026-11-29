@@ -28,49 +28,54 @@ export const AnimatedBottomSheet: React.FC<AnimatedBottomSheetProps> = ({
     avoidKeyboard = false,
 }) => {
     const [mounted, setMounted] = useState(visible);
+    const mountedRef = useRef(visible);
     const backdropOpacity = useRef(new Animated.Value(0)).current;
     const translateY = useRef(new Animated.Value(360)).current;
     const keyboardOffset = useRef(new Animated.Value(0)).current;
 
     useEffect(() => {
         if (visible) {
+            mountedRef.current = true;
             setMounted(true);
             backdropOpacity.setValue(0);
             translateY.setValue(360);
             Animated.parallel([
                 Animated.timing(backdropOpacity, {
                     toValue: 1,
-                    duration: 210,
+                    duration: 180,
                     easing: Easing.out(Easing.cubic),
                     useNativeDriver: true,
                 }),
                 Animated.spring(translateY, {
                     toValue: 0,
                     damping: 24,
-                    stiffness: 240,
-                    mass: 0.9,
+                    stiffness: 260,
+                    mass: 0.85,
                     useNativeDriver: true,
                 }),
             ]).start();
-        } else if (mounted) {
+        } else if (mountedRef.current) {
             Animated.parallel([
                 Animated.timing(backdropOpacity, {
                     toValue: 0,
-                    duration: 180,
+                    duration: 150,
                     easing: Easing.in(Easing.cubic),
                     useNativeDriver: true,
                 }),
                 Animated.timing(translateY, {
                     toValue: 380,
-                    duration: 200,
+                    duration: 165,
                     easing: Easing.in(Easing.cubic),
                     useNativeDriver: true,
                 }),
             ]).start(({ finished }) => {
-                if (finished) setMounted(false);
+                if (finished) {
+                    mountedRef.current = false;
+                    setMounted(false);
+                }
             });
         }
-    }, [visible, mounted, backdropOpacity, translateY]);
+    }, [visible, backdropOpacity, translateY]);
 
     // Sube la lámina automáticamente sobre el teclado virtual en Android e iOS
     useEffect(() => {

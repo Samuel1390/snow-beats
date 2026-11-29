@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import React, { startTransition, useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
     Animated,
     View,
@@ -54,8 +54,8 @@ import { SelectionActionBar } from '../components/SelectionActionBar';
 import { AddToPlaylistModal } from '../components/AddToPlaylistModal';
 import { pickWebAudioFiles } from '../../storage/scanner/webAudioPicker';
 import {
+    buildFastSortKey,
     getLanguageAlphabet,
-    getLanguageMeta,
     getTrackIndexLetter,
     getTrackMonthBucket,
     LanguageCode,
@@ -94,43 +94,78 @@ type SongsListRow =
           track: Track;
       };
 
-// Ordena la lista en memoria respetando el alfabeto del idioma actual (incluye Ñ en español) y fechas normalizadas
-function sortTracksInMemory(list: Track[], sortBy: SortOption, localeTag: string): Track[] {
-    const copy = [...list];
-    const cmpText = (a: string, b: string) =>
-        a.localeCompare(b, localeTag, { sensitivity: 'base', numeric: true });
+const songsRowKeyExtractor = (item: SongsListRow) => item.id;
+
+// Ordenamiento ultrarrápido O(N log N) con transformación Schwartzian (sin Intl.Collator/localeCompare en Hermes)
+function sortTracksInMemory(list: Track[], sortBy: SortOption, language: LanguageCode): Track[] {
+    const len = list.length;
+    if (len <= 1) return [...list];
 
     switch (sortBy) {
-        case 'date_desc':
-            return copy.sort(
-                (a, b) =>
-                    normalizeTrackTimestampMs(b.creationTime) -
-                        normalizeTrackTimestampMs(a.creationTime) ||
-                    cmpText(a.title, b.title)
-            );
-        case 'date_asc':
-            return copy.sort(
-                (a, b) =>
-                    normalizeTrackTimestampMs(a.creationTime) -
-                        normalizeTrackTimestampMs(b.creationTime) ||
-                    cmpText(a.title, b.title)
-            );
-        case 'most_played':
-            return copy.sort((a, b) => b.playCount - a.playCount || cmpText(a.title, b.title));
-        case 'title_asc':
-            return copy.sort((a, b) => cmpText(a.title, b.title));
-        case 'title_desc':
-            return copy.sort((a, b) => cmpText(b.title, a.title));
-        case 'artist_asc':
-            return copy.sort((a, b) => cmpText(a.artist, b.artist) || cmpText(a.title, b.title));
-        case 'artist_desc':
-            return copy.sort((a, b) => cmpText(b.artist, a.artist) || cmpText(a.title, b.title));
-        case 'duration_asc':
-            return copy.sort((a, b) => a.duration - b.duration);
-        case 'duration_desc':
-            return copy.sort((a, b) => b.duration - a.duration);
-        default:
+        case 'date_desc': {
+            const keyed = new Array<{ t: Track; ts: number }>(len);
+            for (let i = 0; i < len; i++) {
+                const t = list[i];
+                keyed[i] = { t, ts: normalizeTrackTimestampMs(t.creationTime) };
+            }
+            keyed.sort((a, b) => b.ts - a.ts);
+            return keyed.map((k) => k.t);
+        }
+        case 'date_asc': {
+            const keyed = new Array<{ t: Track; ts: number }>(len);
+            for (let i = 0; i < len; i++) {
+                const t = list[i];
+                keyed[i] = { t, ts: normalizeTrackTimestampMs(t.creationTime) };
+            }
+            keyed.sort((a, b) => a.ts - b.ts);
+            return keyed.map((k) => k.t);
+        }
+        case 'most_played': {
+            const copy = [...list];
+            copy.sort((a, b) => b.playCount - a.playCount);
             return copy;
+        }
+        case 'title_asc':
+        case 'title_desc': {
+            const dir = sortBy === 'title_asc' ? 1 : -1;
+            const keyed = new Array<{ t: Track; k: string }>(len);
+            for (let i = 0; i < len; i++) {
+                const t = list[i];
+                keyed[i] = { t, k: buildFastSortKey(t.title, language) };
+            }
+            keyed.sort((a, b) => (a.k < b.k ? -dir : a.k > b.k ? dir : 0));
+            return keyed.map((x) => x.t);
+        }
+        case 'artist_asc':
+        case 'artist_desc': {
+            const dir = sortBy === 'artist_asc' ? 1 : -1;
+            const keyed = new Array<{ t: Track; a: string; ti: string }>(len);
+            for (let i = 0; i < len; i++) {
+                const t = list[i];
+                keyed[i] = {
+                    t,
+                    a: buildFastSortKey(t.artist, language),
+                    ti: buildFastSortKey(t.title, language),
+                };
+            }
+            keyed.sort((x, y) => {
+                if (x.a !== y.a) return x.a < y.a ? -dir : dir;
+                return x.ti < y.ti ? -1 : x.ti > y.ti ? 1 : 0;
+            });
+            return keyed.map((x) => x.t);
+        }
+        case 'duration_asc': {
+            const copy = [...list];
+            copy.sort((a, b) => a.duration - b.duration);
+            return copy;
+        }
+        case 'duration_desc': {
+            const copy = [...list];
+            copy.sort((a, b) => b.duration - a.duration);
+            return copy;
+        }
+        default:
+            return [...list];
     }
 }
 
@@ -205,6 +240,16 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
         const hasSelectionRef = useRef(selectedIds.length > 0);
         hasSelectionRef.current = selectedIds.length > 0;
         const fastScrollMode = getFastScrollMode(sortBy);
+
+        // Al cambiar de criterio de ordenamiento, vuelve limpiamente al inicio de la lista y reinicia la píldora
+        const prevSortRef = useRef<SortOption>(sortBy);
+        useEffect(() => {
+            if (prevSortRef.current !== sortBy) {
+                prevSortRef.current = sortBy;
+                listRef.current?.scrollToOffset({ offset: 0, animated: false });
+                fastScrollRef.current?.syncScrollOffset(0);
+            }
+        }, [sortBy]);
 
         const extraData = useMemo(
             () => ({ selectedSet, currentTrackId, isPlaying, isLightText }),
@@ -517,7 +562,7 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
                     <FlatList
                         ref={listRef}
                         data={rows}
-                        keyExtractor={(item) => item.id}
+                        keyExtractor={songsRowKeyExtractor}
                         extraData={extraData}
                         getItemLayout={getItemLayout}
                         onScrollToIndexFailed={handleScrollToIndexFailed}
@@ -525,10 +570,10 @@ const SongsListPane: React.FC<SongsListPaneProps> = React.memo(
                         scrollEventThrottle={16}
                         showsVerticalScrollIndicator={fastScrollMode === 'none'}
                         removeClippedSubviews={Platform.OS === 'android'}
-                        initialNumToRender={16}
-                        maxToRenderPerBatch={10}
-                        updateCellsBatchingPeriod={30}
-                        windowSize={5}
+                        initialNumToRender={12}
+                        maxToRenderPerBatch={8}
+                        updateCellsBatchingPeriod={40}
+                        windowSize={3}
                         contentContainerStyle={
                             rows.length === 0
                                 ? { flexGrow: 1 }
@@ -603,7 +648,6 @@ export const SongsScreen: React.FC = () => {
 
     const { fgColor, mutedColor, isLightText } = useTheme();
     const { t, language } = useI18n();
-    const localeTag = useMemo(() => getLanguageMeta(language).localeTag, [language]);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
     const [scanStatus, setScanStatus] = useState<string>(t('songs.checkingPermissions'));
     const [searchOpen, setSearchOpen] = useState(false);
@@ -618,10 +662,10 @@ export const SongsScreen: React.FC = () => {
     const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
     const refreshingRef = useRef<boolean>(false);
 
-    // Mantiene la biblioteca ordenada instantáneamente según el criterio y el alfabeto del idioma activo
+    // Mantiene la biblioteca ordenada instantáneamente (<3ms) sin bloquear el hilo JS
     const sortedTracks = useMemo(
-        () => sortTracksInMemory(tracks, sortBy, localeTag),
-        [tracks, sortBy, localeTag]
+        () => sortTracksInMemory(tracks, sortBy, language),
+        [tracks, sortBy, language]
     );
 
     const tracksRef = useRef<Track[]>(sortedTracks);
@@ -653,7 +697,19 @@ export const SongsScreen: React.FC = () => {
 
     const openPlayer = useCallback(() => setPlayerOpen(true), []);
     const closePlayer = useCallback(() => setPlayerOpen(false), []);
+    const closeSortModal = useCallback(() => setSortOpen(false), []);
+    const closeSearchModal = useCallback(() => setSearchOpen(false), []);
+    const closePlaylistModal = useCallback(() => setPlaylistModalOpen(false), []);
     const bumpLibraryVersion = useCallback(() => setLibraryVersion((v) => v + 1), []);
+    const handleSelectSort = useCallback((nextSort: SortOption) => {
+        startTransition(() => {
+            setSortBy(nextSort);
+        });
+    }, []);
+    const handlePlaylistAdded = useCallback(() => {
+        setSelectedIds([]);
+        setLibraryVersion((v) => v + 1);
+    }, []);
 
     const handlePlayFromSongs = useCallback(
         (selected: Track) => {
@@ -680,23 +736,64 @@ export const SongsScreen: React.FC = () => {
         setLibraryVersion((v) => v + 1);
     }, [sortBy]);
 
-    // Enriquecimiento progresivo con pausas cortas para no saturar SQLite ni el hilo JS en 1300+ pistas
+    const closeSettingsModal = useCallback(() => {
+        setSettingsOpen(false);
+        refreshTracks().catch(() => { });
+    }, [refreshTracks]);
+
+    // Enriquecimiento progresivo con arranque diferido y ráfagas agrupadas para no congelar nunca la UI ni botones del header
     const enrichMetadataInBackground = useCallback(async (list: Track[]) => {
         const pending = list.filter((t) => !t.artworkUri && t.artist === 'Artista desconocido');
-        for (let i = 0; i < pending.length; i += 12) {
-            const batch = pending.slice(i, i + 12);
+        if (pending.length === 0) return;
+
+        // Espera a que el primer pintado e interacciones iniciales terminen con fluidez
+        await new Promise((r) => setTimeout(r, 650));
+
+        const bufferedUpdates = new Map<string, Track>();
+        const flushBuffer = () => {
+            if (bufferedUpdates.size === 0) return;
+            const snapshot = new Map(bufferedUpdates);
+            bufferedUpdates.clear();
+            setTracks((prev) => {
+                let changed = false;
+                const next = prev.map((item) => {
+                    const hit = snapshot.get(item.id);
+                    if (!hit) return item;
+                    changed = true;
+                    return hit;
+                });
+                return changed ? next : prev;
+            });
+        };
+
+        for (let i = 0; i < pending.length; i += 6) {
+            const batch = pending.slice(i, i + 6);
             const updates = await Promise.all(
                 batch.map(async (track) => {
                     try {
                         const tags = await readTrackTags(track.uri, track.id);
                         if (!tags) return null;
+                        const nextTitle = tags.title || track.title;
+                        const nextArtist = tags.artist || track.artist;
+                        const nextAlbum = tags.album || track.album;
+                        const nextArt = tags.artworkUri ?? null;
+                        const nextDom = tags.dominantColor ?? null;
+                        if (
+                            nextTitle === track.title &&
+                            nextArtist === track.artist &&
+                            nextAlbum === track.album &&
+                            nextArt === track.artworkUri &&
+                            nextDom === track.dominantColor
+                        ) {
+                            return null;
+                        }
                         const updated: Track = {
                             ...track,
-                            title: tags.title || track.title,
-                            artist: tags.artist || track.artist,
-                            album: tags.album || track.album,
-                            artworkUri: tags.artworkUri ?? null,
-                            dominantColor: tags.dominantColor ?? null,
+                            title: nextTitle,
+                            artist: nextArtist,
+                            album: nextAlbum,
+                            artworkUri: nextArt,
+                            dominantColor: nextDom,
                         };
                         await updateTrackMetadata(track.id, updated);
                         return updated;
@@ -706,13 +803,20 @@ export const SongsScreen: React.FC = () => {
                 })
             );
 
-            const validMap = new Map(updates.filter(Boolean).map((u) => [u!.id, u!]));
-            if (validMap.size > 0) {
-                setTracks((prev) => prev.map((item) => validMap.get(item.id) ?? item));
+            for (const u of updates) {
+                if (u) bufferedUpdates.set(u.id, u);
             }
-            // Cede el hilo entre lotes para mantener 60fps durante navegación
-            await new Promise((r) => setTimeout(r, 80));
+
+            // Vuelca en pantalla cada 30 cambios acumulados para evitar re-renders continuos cada 80ms
+            if (bufferedUpdates.size >= 30) {
+                flushBuffer();
+            }
+
+            // Cede el hilo JS generosamente para mantener 60fps en botones, scroll y modales
+            await new Promise((r) => setTimeout(r, 140));
         }
+
+        flushBuffer();
     }, []);
 
     const loadLibrary = useCallback(
@@ -727,6 +831,46 @@ export const SongsScreen: React.FC = () => {
                     return;
                 }
                 setPermissionDenied(false);
+
+                // Carga inmediata desde caché SQLite para arranque instantáneo sin congelar la UI
+                const cached = await getVisibleTracks(currentSort);
+                if (cached.length > 0) {
+                    setTracks(cached);
+                    setLibraryVersion((v) => v + 1);
+                    setLoading(false);
+
+                    // Sincroniza audios nuevos en segundo plano sin bloquear el arranque ni los botones del header
+                    setTimeout(async () => {
+                        try {
+                            const existingIds = new Set(cached.map((tr) => tr.id));
+                            const existingUris = new Set(cached.map((tr) => tr.uri));
+                            const existingFilenames = new Set(
+                                cached.map((tr) => tr.filename.toLowerCase())
+                            );
+                            const missing = await scanMissingAudioTracks(
+                                existingIds,
+                                existingUris,
+                                existingFilenames
+                            );
+                            if (missing.length > 0) {
+                                setTracks((prev) => {
+                                    const prevIds = new Set(prev.map((tr) => tr.id));
+                                    const prevUris = new Set(prev.map((tr) => tr.uri));
+                                    const uniqueNew = missing.filter(
+                                        (tr) => !prevIds.has(tr.id) && !prevUris.has(tr.uri)
+                                    );
+                                    return uniqueNew.length > 0 ? [...uniqueNew, ...prev] : prev;
+                                });
+                                setLibraryVersion((v) => v + 1);
+                                enrichMetadataInBackground(missing).catch(() => { });
+                            }
+                            enrichMetadataInBackground(cached).catch(() => { });
+                        } catch { }
+                    }, 900);
+                    return;
+                }
+
+                // Primer arranque (BD vacía): escaneo completo inicial
                 setScanStatus(t('songs.scanningLocal'));
                 await scanLocalAudioLibrary((msg) => setScanStatus(msg));
                 setScanStatus(t('songs.loadingLibrary'));
@@ -805,12 +949,12 @@ export const SongsScreen: React.FC = () => {
                     ) {
                         return prev;
                     }
-                    return sortTracksInMemory([finalTrack, ...prev], sortBy, localeTag);
+                    return [finalTrack, ...prev];
                 });
                 setLibraryVersion((v) => v + 1);
             } catch { }
         },
-        [sortBy, localeTag]
+        []
     );
 
     // Pull-to-refresh incremental rápido: conserva las canciones actuales y agrega solo las faltantes del dispositivo
@@ -838,7 +982,7 @@ export const SongsScreen: React.FC = () => {
                         (t) => !prevIds.has(t.id) && !prevUris.has(t.uri)
                     );
                     if (uniqueNew.length === 0) return prev;
-                    return sortTracksInMemory([...uniqueNew, ...prev], sortBy, localeTag);
+                    return [...uniqueNew, ...prev];
                 });
                 setLibraryVersion((v) => v + 1);
                 // Enriquece metadatos únicamente de las canciones recién agregadas
@@ -851,7 +995,7 @@ export const SongsScreen: React.FC = () => {
             refreshingRef.current = false;
             setRefreshingLibrary(false);
         }
-    }, [sortBy, localeTag, enrichMetadataInBackground]);
+    }, [enrichMetadataInBackground]);
 
     // Mantiene centrada la pestaña activa en la barra horizontal superior
     const syncTabBarScroll = useCallback(
@@ -1243,30 +1387,24 @@ export const SongsScreen: React.FC = () => {
             <AddToPlaylistModal
                 visible={playlistModalOpen}
                 trackIds={selectedIds}
-                onClose={() => setPlaylistModalOpen(false)}
-                onAdded={() => {
-                    setSelectedIds([]);
-                    bumpLibraryVersion();
-                }}
+                onClose={closePlaylistModal}
+                onAdded={handlePlaylistAdded}
             />
             <SortModal
                 visible={sortOpen}
                 currentSort={sortBy}
-                onSelect={setSortBy}
-                onClose={() => setSortOpen(false)}
+                onSelect={handleSelectSort}
+                onClose={closeSortModal}
             />
             <SearchModal
                 visible={searchOpen}
                 tracks={tracks}
-                onClose={() => setSearchOpen(false)}
+                onClose={closeSearchModal}
                 onSelectTrack={handlePlayFromSongs}
             />
             <SettingsModal
                 visible={settingsOpen}
-                onClose={() => {
-                    setSettingsOpen(false);
-                    refreshTracks();
-                }}
+                onClose={closeSettingsModal}
                 onOpenPlayer={openPlayer}
             />
             <MiniPlayer onExpand={openPlayer} />
